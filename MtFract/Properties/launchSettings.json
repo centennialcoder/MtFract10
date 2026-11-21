@@ -1,0 +1,11 @@
+{
+  "profiles": {
+    "MtFract": {
+      "commandName": "Project"
+    },
+    "MtFract Bench": {
+      "commandName": "Project",
+      "commandLineArgs": "--bench 5"
+    }
+  }
+}
