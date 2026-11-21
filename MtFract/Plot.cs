@@ -23,6 +23,8 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Text;
 using System.Threading.Tasks;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 
 namespace MtFract
@@ -98,6 +100,15 @@ namespace MtFract
 			//bitmaps
 			private Bitmap _bmpPlot;					//calculated bitmap from m_plot
 			private bool _bmpChanged;					//bmpPlot has changed
+
+			//pixel buffer: worker threads write colors here without locking (columns never overlap),
+			//then it is copied into _bmpPlot in one go (FlushPixelsToBitmap)
+			private byte[] _pixels;
+			private int _pixStride, _pixW, _pixH;
+			private volatile bool _pixDirty;
+
+			//imaginary value of each row for the current render (double mode)
+			private double[] _rowY;
 			private Coloring _colorLookup;				//coloring scheme
 
 			//flags and status
@@ -107,6 +118,7 @@ namespace MtFract
 			private bool forceTotalRecalc;				//skip rendering shortcuts
 			private TimeSpan _lastRenderTime;			//time to render last plot
 			private DateTime _renderTimeStart;			//time started rending next plot
+			private Stopwatch _renderWatch = new Stopwatch();	//precise render timing
 
 			//restart rendering flags
 			private int continueCol;					//last col calculated
@@ -189,6 +201,7 @@ namespace MtFract
 			public Bitmap BmpPlot
 			{	//readonly  returns copy
 				get {
+					FlushPixelsToBitmap();
 					lock (bitmapLock)
 					{
 						_bmpChanged = false;		//we got it, now it hasn't changed
@@ -429,6 +442,26 @@ namespace MtFract
 				}
 			}
 
+			/// <summary>
+			/// FNV-1a hash of every pixel's iteration count in the finished plot.
+			/// Used by the benchmark to prove an optimization did not change the picture.
+			/// </summary>
+			public ulong IterationChecksum()
+			{
+				ulong hash = 14695981039346656037UL;
+				if (plot == null) return hash;
+				foreach (int[] column in plot)
+				{
+					if (column == null) continue;
+					foreach (int value in column)
+					{
+						hash ^= (uint)value;
+						hash *= 1099511628211UL;
+					}
+				}
+				return hash;
+			}
+
 			public void CalcPlot(bool bRecalcAll)
 			{	//Calculate next Mandelbrot based on current plot and nextPlotTrans
 				try
@@ -566,11 +599,14 @@ namespace MtFract
 					_mustRecolor = false;
 					_renderStatus = eRenderStatus.Render_InProgress;
 
+					SyncPixelsFromBitmap();
 					for (int col = 0; col < plot.Length; col++)
 					{
 						//for each column in plot
 						SetColPixelsInBmp(col, plot[col]);
 					}
+					_pixDirty = true;
+					FlushPixelsToBitmap();
 
 					//let GUI know plot has changed
 					_bmpChanged = true;
@@ -811,6 +847,7 @@ namespace MtFract
 					//Set Status and timing
 					SetRenderStatus(eRenderStatus.Render_InProgress);
 					_renderTimeStart = DateTime.Now;
+					_renderWatch.Restart();
 					if (!bContinue)
 					{
 						RenderTimePartial = System.TimeSpan.Zero;	//Reset partials
@@ -901,6 +938,16 @@ namespace MtFract
 				{
 					GetIterationSteps();
 
+					//start the pixel buffer from the current bitmap (keeps any panned preview)
+					SyncPixelsFromBitmap();
+
+					//imaginary value of each row, once per render instead of once per pixel
+					int height = PlotRect.Height;
+					if (_rowY == null || _rowY.Length != height)
+						_rowY = new double[height];
+					for (int row = 0; row < height; row++)
+						_rowY[row] = (double)(_complexRect.y0D - iterStep.yD * row);
+
 					if (bContinue)
 					{
 						startCol = continueCol;
@@ -938,8 +985,12 @@ namespace MtFract
 					//now we are finished 
 					int lastCol;
 
+					//copy all the colors into the bitmap
+					_pixDirty = true;
+					FlushPixelsToBitmap();
+
 					//Set RenderTime
-					_lastRenderTime = (DateTime.Now - _renderTimeStart) + RenderTimePartial;
+					_lastRenderTime = _renderWatch.Elapsed + RenderTimePartial;
 
 					//did we finish?
 					if (result.IsCompleted)
@@ -1013,9 +1064,6 @@ namespace MtFract
 						eShortCut ptShortcut;
 						int origRow, origCol;
 
-						//imaginary value of this point
-						MultiFloat iVal = new MultiFloat(_complexRect.y0D - iterStep.yD * row);
-
 						//check shortcuts vs. row   panRect.y < row < panRect.y + panRect.height
 						if ((row >= m_panRect.y0) && (row < m_panRect.y0 + m_panRect.height))
 						{
@@ -1039,7 +1087,7 @@ namespace MtFract
 									Console.WriteLine("invalid Pan copy ({0},{1}) to ({2},{3})", 
 										origCol, origRow, curCol, row);
 									//just try double
-									colOut[row] = MandNumber(rVal.valD, iVal.valD, _numIterations);
+									colOut[row] = MandNumber(rVal.valD, _complexRect.y0D - iterStep.yD * row, _numIterations);
 								}
 								else
 									colOut[row] = plot[origCol][origRow];
@@ -1055,7 +1103,7 @@ namespace MtFract
 								{
 									Console.WriteLine("invalid ZoomOut copy ({0},{1}) to ({2},{3})", 
 										origCol, origRow, curCol, row);
-									colOut[row] = MandNumber(rVal.valD, iVal.valD, _numIterations);
+									colOut[row] = MandNumber(rVal.valD, _complexRect.y0D - iterStep.yD * row, _numIterations);
 								}
 								else
 									colOut[row] = plot[origCol][origRow];
@@ -1066,11 +1114,11 @@ namespace MtFract
 								switch (_dataType)
 								{
 									case eDataType.Double:
-										colOut[row] = MandNumber(rVal.val, iVal.val, _numIterations);
+										colOut[row] = MandNumber(rVal.val, _rowY[row], _numIterations);
 										break;
 
 									case eDataType.Decimal:
-										colOut[row] = MandNumber(rVal.valD, iVal.valD, _numIterations);
+										colOut[row] = MandNumber(rVal.valD, _complexRect.y0D - iterStep.yD * row, _numIterations);
 										break;
 								}
 								break;
@@ -1083,41 +1131,75 @@ namespace MtFract
 
 			private void SetColPixelsInBmp(int col, int[] MandVal)
 			{
-				//Set pixels in this col of bmpPlot using color mapping - OPTIMIZED with LockBits
+				//Set pixels for this col in the pixel buffer using color mapping.
+				//No lock: each column touches only its own bytes. FlushPixelsToBitmap copies them to _bmpPlot.
+				byte[] buf = _pixels;
+				if (buf == null || col >= _pixW) return;
+
+				int stride = _pixStride;
+				int rows = Math.Min(_pixH, MandVal.Length);
+				int offset = col * 3;
+				for (int row = 0; row < rows; row++, offset += stride)
+				{
+					Color color = _colorLookup.ColorLookup(MandVal[row], _numIterations);
+					buf[offset] = color.B;
+					buf[offset + 1] = color.G;
+					buf[offset + 2] = color.R;
+				}
+				_pixDirty = true;
+				_bmpChanged = true;
+			}
+
+			private void SyncPixelsFromBitmap()
+			{
+				//(re)creates the pixel buffer to match _bmpPlot and copies the bitmap into it
 				try
 				{
 					lock (bitmapLock)
 					{
-						BitmapData bmpData = _bmpPlot.LockBits(
-							new Rectangle(0, 0, _bmpPlot.Width, _bmpPlot.Height),
-							ImageLockMode.WriteOnly,
-							PixelFormat.Format24bppRgb);
-
+						int w = _bmpPlot.Width, h = _bmpPlot.Height;
+						BitmapData data = _bmpPlot.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
 						try
 						{
-							int stride = bmpData.Stride;
-							int bytesPerPixel = 3;
-
-							unsafe
-							{
-								byte* ptr = (byte*)bmpData.Scan0;
-
-								for (int row = 0; row < _plotRect.Height; row++)
-								{
-									Color color = _colorLookup.ColorLookup(MandVal[row], _numIterations);
-									
-									int offset = row * stride + col * bytesPerPixel;
-									ptr[offset] = color.B;
-									ptr[offset + 1] = color.G;
-									ptr[offset + 2] = color.R;
-								}
-							}
+							int len = data.Stride * h;
+							if (_pixels == null || _pixels.Length != len)
+								_pixels = new byte[len];
+							_pixStride = data.Stride;
+							_pixW = w;
+							_pixH = h;
+							Marshal.Copy(data.Scan0, _pixels, 0, len);
 						}
 						finally
 						{
-							_bmpPlot.UnlockBits(bmpData);
+							_bmpPlot.UnlockBits(data);
 						}
+						_pixDirty = false;
+					}
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+			}
 
+			private void FlushPixelsToBitmap()
+			{
+				//copies the pixel buffer into _bmpPlot in one go
+				try
+				{
+					lock (bitmapLock)
+					{
+						if (!_pixDirty || _pixels == null) return;
+						_pixDirty = false;
+						int w = _bmpPlot.Width, h = _bmpPlot.Height;
+						if (w != _pixW || h != _pixH) return;	//bitmap was resized since the buffer was made
+
+						BitmapData data = _bmpPlot.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+						try
+						{
+							Marshal.Copy(_pixels, 0, data.Scan0, Math.Min(_pixels.Length, data.Stride * h));
+						}
+						finally
+						{
+							_bmpPlot.UnlockBits(data);
+						}
 						_bmpChanged = true;
 					}
 				}
@@ -1130,36 +1212,36 @@ namespace MtFract
 				// if |Cn| >= 2, return n
 				//otherwise return RenderDepth
 
+				//points inside the main cardioid or the period-2 bulb never escape: skip iterating
+				double xq = r0 - 0.25;
+				double i0sq = i0 * i0;
+				double q = xq * xq + i0sq;
+				if (q * (q + xq) <= 0.25 * i0sq)
+					return RenderDepth;
+				double xb = r0 + 1.0;
+				if (xb * xb + i0sq <= 0.0625)
+					return RenderDepth;
+
 				int cnt = 1;
-				double rnew, inew, rsq, isq;
+				double rnew = r0;
+				double inew = i0;
+				double rsq = r0 * r0;
+				double isq = i0sq;
 
-				try
+				while ((cnt < RenderDepth) &&
+					((rsq + isq) < 4d))
 				{
-					rnew = r0;
-					inew = i0;
-					rsq = r0 * r0;
-					isq = i0 * i0;
+					//Cn+1 = Cn^2 + C0
+					//		= x(n)^2 - y(n)^2 + x(0)  + i [2x(n)y(n) + y(0)]
+					inew = 2 * rnew * inew + i0;
+					rnew = rsq - isq + r0;
+					rsq = rnew * rnew;
+					isq = inew * inew;
 
-					while ((cnt < RenderDepth) &&
-						((rsq + isq) < 4d))
-					{
-						//Cn+1 = Cn^2 + Cn
-						//		= [x(n) + i y(n)]^2 + x(0) + iy(0)
-						//		= x(n)^2 - y(n)^2 + 2i * x(n) * y(0) + x(n) + iy(0)
-						//		= x(n)^2 - y(n)^2 + x(0)
-						//										 + i [2x(n)y(n) + y(0)]
-						//rlast = rnew;
-						inew = 2 * rnew * inew + i0;
-						rnew = rsq - isq + r0;
-						rsq = rnew * rnew;
-						isq = inew * inew;
-
-						cnt++;
-					}
-
-					//smooth coloring - return double d = n - log2(log(abs(Cn)) / log(RenderDepth))
+					cnt++;
 				}
-				catch (Exception ex) { cErrlog.Log(ex); }
+
+				//smooth coloring - return double d = n - log2(log(abs(Cn)) / log(RenderDepth))
 				return cnt;
 			}
 

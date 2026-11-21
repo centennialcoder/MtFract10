@@ -29,7 +29,7 @@ namespace MtFract
 			private string _colorFile;
 			private string _name;
 			private Color[] _colorMap;
-			private Color[] _colorCache;				//cache for ColorLookup results
+			private volatile Color[] _colorCache;				//cache for ColorLookup results
 			private int _colorCacheMaxIter;			//max iteration value for current cache
 
 		#endregion //Private Data
@@ -234,16 +234,18 @@ namespace MtFract
 						return Color.Black;
 
 					//Check if cache is valid and can be used
-					if ((_colorCache != null) && (MaxIter == _colorCacheMaxIter) && (NumIter < _colorCache.Length))
+					//(read the array once: render threads call this in parallel; the cache length is its MaxIter)
+					Color[] cache = _colorCache;
+					if ((cache != null) && (cache.Length == MaxIter))
 					{
-						return _colorCache[NumIter];
+						return cache[NumIter];
 					}
 
 					//Cache miss - compute and store result
 					Color colorOut = ComputeColorForIteration(NumIter);
 					
 					//If this is first time seeing this MaxIter, build cache
-					if ((_colorCache == null) || (MaxIter != _colorCacheMaxIter))
+					if ((cache == null) || (cache.Length != MaxIter))
 					{
 						BuildColorCache(MaxIter);
 					}
@@ -297,14 +299,15 @@ namespace MtFract
 			{	//Build cache of all possible color lookups for current MaxIter and color parameters
 				try
 				{
-					_colorCacheMaxIter = MaxIter;
-					_colorCache = new Color[MaxIter];
-
+					//fill a new array first, then publish it in one step so other threads never see it half-built
+					Color[] cache = new Color[MaxIter];
 					for (int i = 1; i < MaxIter; i++)
 					{
-						_colorCache[i] = ComputeColorForIteration(i);
+						cache[i] = ComputeColorForIteration(i);
 					}
-					_colorCache[0] = Color.Black;
+					cache[0] = Color.Black;
+					_colorCacheMaxIter = MaxIter;
+					_colorCache = cache;
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}

@@ -1259,12 +1259,13 @@ namespace MtFract
 				string config = "Release";
 #endif
 				string line = string.Format(System.Globalization.CultureInfo.InvariantCulture,
-					"{0:yyyy-MM-dd HH:mm:ss}  {1}  .NET {2}  {3} cores  {4}x{5}  {6} iter  {7}  {8} x{9}  {10}  best {11:0} ms  avg {12:0} ms  {13:0.00} MPix/s  runs [{14}]",
+					"{0:yyyy-MM-dd HH:mm:ss}  {1}  .NET {2}  {3} cores  {4}x{5}  {6} iter  {7}  {8} x{9}  {10}  best {11:0} ms  avg {12:0} ms  {13:0.00} MPix/s  runs [{14}]  checksum {15:X16}",
 					DateTime.Now, config, Environment.Version, Environment.ProcessorCount,
 					picFractal.Width, picFractal.Height, _params.NumIter, _plot.DataType,
 					_colors.CycleType, _colors.CycleFactor, Path.GetFileName(_colors.ColorFile),
 					best, avg, mpix / (best / 1000.0),
-					string.Join(", ", _benchTimesMs.ConvertAll(ms => ms.ToString("0", System.Globalization.CultureInfo.InvariantCulture))));
+					string.Join(", ", _benchTimesMs.ConvertAll(ms => ms.ToString("0", System.Globalization.CultureInfo.InvariantCulture))),
+					_plot.IterationChecksum());
 				string file = Path.Combine(AppContext.BaseDirectory, "MtFract bench.txt");
 				File.AppendAllText(file, line + Environment.NewLine);
 				Log.Info("Bench: " + line);
@@ -1273,14 +1274,8 @@ namespace MtFract
 			//Event Handlers
 			private void plotFinished(object sender, EventArgs e)
 			{
-				//Plot has finished rendering Mandelbrot set
-				//invalidate picture to draw it
-				resetPanRect();
-
-				//wait for display update before saving image
-				Application.DoEvents();
-				System.Threading.Thread.Sleep(250);
-
+				//Plot has finished rendering Mandelbrot set (runs on a worker thread)
+				//the UI-thread part resets the pan, redraws and saves the picture
 				updatePlotInfoInUiThread();
 
 				//change status
@@ -1298,6 +1293,9 @@ namespace MtFract
 				}
 				else
 				{
+					//invalidate picture to draw it
+					resetPanRect();
+
 					lblRenderTime.Text = renderTimeString();
 					Log.Info("Render took {0} ({1:0} ms)", lblRenderTime.Text, _plot.LastRenderTime.TotalMilliseconds);
 					_benchResultReady = true;
@@ -1306,6 +1304,7 @@ namespace MtFract
 					//save file if we are rendering Series
 					if (_series.ZoomType != eZoomType.Manual)
 					{
+						picFractal.Refresh();	//draw the finished plot into bmpScreen before saving it
 						saveNextPic();
 					}
 				}
