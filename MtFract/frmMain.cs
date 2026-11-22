@@ -83,6 +83,12 @@ namespace MtFract
 			private System.Collections.Generic.List<double> _benchTimesMs = new System.Collections.Generic.List<double>();
 			private bool _benchResultReady;
 			private int _benchRendersDone;
+			private int _benchView;		//0 = full set, 1 = zoomed view
+
+			//Benchmark view 2: zoomed-in area near the main cardioid's neck (center -0.74993072836, 0.05946278310),
+			//same real-axis width as Mark's 3840x2016 view, height set for the 1024x768 benchmark picture
+			private static readonly MultiRect BENCH_ZOOM_RECT = new MultiRect(
+				-0.75267174565257m, 0.0615185460623352475m, 0.0054820345786822m, 0.00411152593401165m);
 
 		#endregion //Private Variables
 
@@ -134,6 +140,7 @@ namespace MtFract
 						_series = new SeriesData();
 						_params = new Params();
 						_params.PanRect = new MultiRect(0, 0, (double)picFractal.Width, (double)picFractal.Height);
+						_params.WindowSize = picFractal.Size;		//shown as Picture Size in Parameters
 						_params.ZoomVal = 1.0d;
 
 						//forms
@@ -216,6 +223,9 @@ namespace MtFract
 							picHt = 10;
 
 						resetPanRect();
+
+						//shown as Picture Size in Parameters
+						_params.WindowSize = new Size(picWd, picHt);
 
 						//change plot size
 						_plot.ResetPlotSize(picWd, picHt);
@@ -1224,8 +1234,17 @@ namespace MtFract
 
 					if (_benchTimesMs.Count >= Program.BenchRuns)
 					{
+						writeBenchResults(_benchView == 0 ? "full" : "zoom");
+						if (_benchView == 0)
+						{
+							//second view: render the zoomed area (that first render is its warm-up)
+							_benchView = 1;
+							_benchTimesMs.Clear();
+							_benchRendersDone = 0;
+							_plot.ResetPlotBoundary(BENCH_ZOOM_RECT);
+							return;
+						}
 						_benchTimer.Stop();
-						writeBenchResults();
 						this.Close();
 						return;
 					}
@@ -1242,7 +1261,7 @@ namespace MtFract
 				}
 			}
 
-			private void writeBenchResults()
+			private void writeBenchResults(string viewName)
 			{
 				//appends one line per benchmark run to "MtFract bench.txt" next to the exe
 				double best = double.MaxValue, total = 0;
@@ -1259,13 +1278,13 @@ namespace MtFract
 				string config = "Release";
 #endif
 				string line = string.Format(System.Globalization.CultureInfo.InvariantCulture,
-					"{0:yyyy-MM-dd HH:mm:ss}  {1}  .NET {2}  {3} cores  {4}x{5}  {6} iter  {7}  {8} x{9}  {10}  best {11:0} ms  avg {12:0} ms  {13:0.00} MPix/s  runs [{14}]  checksum {15:X16}",
+					"{0:yyyy-MM-dd HH:mm:ss}  view {16}  {1}  .NET {2}  {3} cores  {4}x{5}  {6} iter  {7}  {8} x{9}  {10}  best {11:0} ms  avg {12:0} ms  {13:0.00} MPix/s  runs [{14}]  checksum {15:X16}",
 					DateTime.Now, config, Environment.Version, Environment.ProcessorCount,
 					picFractal.Width, picFractal.Height, _params.NumIter, _plot.DataType,
 					_colors.CycleType, _colors.CycleFactor, Path.GetFileName(_colors.ColorFile),
 					best, avg, mpix / (best / 1000.0),
 					string.Join(", ", _benchTimesMs.ConvertAll(ms => ms.ToString("0", System.Globalization.CultureInfo.InvariantCulture))),
-					_plot.IterationChecksum());
+					_plot.IterationChecksum(), viewName);
 				string file = Path.Combine(AppContext.BaseDirectory, "MtFract bench.txt");
 				File.AppendAllText(file, line + Environment.NewLine);
 				Log.Info("Bench: " + line);
