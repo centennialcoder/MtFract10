@@ -75,6 +75,10 @@ namespace MtFract
 			private const int DEFAULT_PLOT_WIDTH = 1024;
 			private const int DEFAULT_PLOT_HEIGHT = 768;
 			private const int DEFAULT_ITERATIONS = 4096;
+
+			//Iteration limits offered in the toolbar: powers of 4 from 4^MIN to 4^MAX (4,096 to 16,777,216)
+			private const int MIN_DEPTH_EXP = 6;
+			private const int MAX_DEPTH_EXP = 12;
 			private const Coloring.eCycleType DEFAULT_CYCLE_TYPE = Coloring.eCycleType.Geometric;
 			private const double DEFAULT_CYCLE_FACTOR = 1.2;
 
@@ -163,7 +167,7 @@ namespace MtFract
 						_plot.RenderFinishedEvent += new EventHandler(plotFinished);
 
 						//Rendering
-						for (int exp = 4; exp <= 12; exp++)
+						for (int exp = MIN_DEPTH_EXP; exp <= MAX_DEPTH_EXP; exp++)
 						{
 							int val = (int) Math.Pow(4d, (double)exp);
 							cboDepth.Items.Add(val.ToString("#,0"));
@@ -471,11 +475,11 @@ namespace MtFract
 
 				private void cboDepth_TextChanged(object sender, EventArgs e)
 				{	//set number of iteration to calculate Mandelbrot
-					int maxIterations = 256;
+					int maxIterations = DEFAULT_ITERATIONS;
 					try
 					{
 						if (cboDepth.SelectedIndex >= 0)
-							maxIterations = (int)Math.Pow(4.0, (double)(4 + cboDepth.SelectedIndex));
+							maxIterations = (int)Math.Pow(4.0, (double)(MIN_DEPTH_EXP + cboDepth.SelectedIndex));
 						//myPlot.numIterations = maxIterations;
 						_params.NextMaxIter = maxIterations;
 						_recalcAll = true;
@@ -817,7 +821,7 @@ namespace MtFract
 					//create Plot if necessary
 					if (_plot == null)
 					{
-						_plot = new Plot(picFractal.Width, picFractal.Height, 256, _colors);
+						_plot = new Plot(picFractal.Width, picFractal.Height, DEFAULT_ITERATIONS, _colors);
 					}
 
 					//check if anything changed
