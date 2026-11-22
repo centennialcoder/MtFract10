@@ -40,6 +40,8 @@ namespace MtFract
 		{
 			for (int i = 0; i < args.Length; i++)
 			{
+				if (string.Equals(args[i], "--nogpu", StringComparison.OrdinalIgnoreCase))
+					MandelGpu.Disabled = true;
 				if (string.Equals(args[i], "--bench", StringComparison.OrdinalIgnoreCase))
 				{
 					BenchRuns = 5;

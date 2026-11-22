@@ -26,6 +26,7 @@ namespace MtFract
 		/// Iteration counts for the points (x, ys[k]), written to counts[k].
 		/// Same result as calling MandNumber(x, ys[k], maxIter) for each k.
 		/// </summary>
+		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
 		public static void Compute(double x, ReadOnlySpan<double> ys, Span<int> counts, int maxIter)
 		{
 			int n = ys.Length;
@@ -109,6 +110,7 @@ namespace MtFract
 				counts[pendingRows[start + lane]] = result[lane];
 		}
 
+		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
 		private static void Iterate512(double x, ReadOnlySpan<double> ys, Span<int> result, int maxIter)
 		{
 			Vector512<double> cr = Vector512.Create(x);
@@ -141,6 +143,7 @@ namespace MtFract
 				result[lane] = (int)count.GetElement(lane);
 		}
 
+		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
 		private static void Iterate256(double x, ReadOnlySpan<double> ys, Span<int> result, int maxIter)
 		{
 			Vector256<double> cr = Vector256.Create(x);
@@ -171,6 +174,7 @@ namespace MtFract
 				result[lane] = (int)count.GetElement(lane);
 		}
 
+		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
 		private static int IterateScalar(double r0, double i0, int maxIter)
 		{
 			int cnt = 1;

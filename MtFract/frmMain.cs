@@ -74,6 +74,10 @@ namespace MtFract
 			//Defaults (also the standard benchmark setup)
 			private const int DEFAULT_PLOT_WIDTH = 1024;
 			private const int DEFAULT_PLOT_HEIGHT = 768;
+
+			//Benchmark picture size (MtFract.exe --bench): big enough to time well
+			private const int BENCH_PLOT_WIDTH = 1920;
+			private const int BENCH_PLOT_HEIGHT = 1080;
 			private const int DEFAULT_ITERATIONS = 4096;
 
 			//Iteration limits offered in the toolbar: powers of 4 from 4^MIN to 4^MAX (4,096 to 16,777,216)
@@ -87,12 +91,27 @@ namespace MtFract
 			private System.Collections.Generic.List<double> _benchTimesMs = new System.Collections.Generic.List<double>();
 			private bool _benchResultReady;
 			private int _benchRendersDone;
-			private int _benchView;		//0 = full set, 1 = zoomed view
+			private int _benchPhase;	//index into _benchPhases
+			private System.Collections.Generic.Dictionary<string, int[][]> _benchCpuSnapshots =
+				new System.Collections.Generic.Dictionary<string, int[][]>();	//CPU picture of each view, to compare the GPU against
+			private MultiRect _benchFullRect;	//the full-set view, to come back to it
+
+			//benchmark phases: both views on the CPU, then on the GPU in float, then on the GPU in double.
+			//GPU phases are skipped if there's no GPU.
+			private static readonly (string view, eGpuMode mode)[] _benchPhases =
+			{
+				("full", eGpuMode.Off), ("zoom", eGpuMode.Off),
+				("full", eGpuMode.Always), ("zoom", eGpuMode.Always),
+				("full", eGpuMode.AlwaysDouble), ("zoom", eGpuMode.AlwaysDouble),
+			};
+
+			//Options > Use GPU menu item
+			private ToolStripMenuItem _useGpuMenuItem;
 
 			//Benchmark view 2: zoomed-in area near the main cardioid's neck (center -0.74993072836, 0.05946278310),
-			//same real-axis width as Mark's 3840x2016 view, height set for the 1024x768 benchmark picture
+			//same real-axis width as Mark's 3840x2016 view, height set for the 1920x1080 benchmark picture
 			private static readonly MultiRect BENCH_ZOOM_RECT = new MultiRect(
-				-0.75267174565257m, 0.0615185460623352475m, 0.0054820345786822m, 0.00411152593401165m);
+				-0.75267174565257m, 0.06100460532058379125m, 0.0054820345786822m, 0.0030836444505087375m);
 
 		#endregion //Private Variables
 
@@ -118,8 +137,11 @@ namespace MtFract
 						toolStrip1.Location = new Point(menuMain.Right, 0);
 						int picTop = Math.Max(menuMain.Bottom, toolStrip1.Bottom);
 						//default picture size 1024 x 768 pixels
-						this.ClientSize = new Size(DEFAULT_PLOT_WIDTH, picTop + DEFAULT_PLOT_HEIGHT);
-						picFractal.SetBounds(0, picTop, DEFAULT_PLOT_WIDTH, DEFAULT_PLOT_HEIGHT);
+						//(benchmark mode uses a bigger picture so the times are long enough to measure well)
+						int plotWidth = (Program.BenchRuns > 0) ? BENCH_PLOT_WIDTH : DEFAULT_PLOT_WIDTH;
+						int plotHeight = (Program.BenchRuns > 0) ? BENCH_PLOT_HEIGHT : DEFAULT_PLOT_HEIGHT;
+						this.ClientSize = new Size(plotWidth, picTop + plotHeight);
+						picFractal.SetBounds(0, picTop, plotWidth, plotHeight);
 
 						//Load Toolstrip images
 						toolStrip1.ImageList = GetResourceImages();	
@@ -178,6 +200,20 @@ namespace MtFract
 						setDataType(eDataType.Double);
 
 						//Plot initial Mandelbrot
+						//Options > Use GPU: off by default (float is only accurate for shallow views, see Plot.GPU_MIN_RELATIVE_STEP)
+						//(in benchmark mode DirectX is left alone until the GPU phases)
+						bool gpuOk = (Program.BenchRuns > 0) || MandelGpu.IsAvailable;
+						_useGpuMenuItem = new ToolStripMenuItem();
+						_useGpuMenuItem.CheckOnClick = true;
+						_useGpuMenuItem.Enabled = gpuOk;
+						_useGpuMenuItem.Checked = false;
+						_useGpuMenuItem.ToolTipText = "Render shallow views on the GPU in single precision (faster, a few boundary pixels may differ)";
+						_useGpuMenuItem.Text = (Program.BenchRuns > 0) ? "Use GPU" :
+							(gpuOk ? "Use GPU (" + MandelGpu.DeviceName + ")" : "Use GPU (none found)");
+						_useGpuMenuItem.CheckedChanged += useGpuMenuItem_CheckedChanged;
+						optionsToolStripMenuItem.DropDownItems.Add(_useGpuMenuItem);
+						_plot.GpuMode = (Program.BenchRuns > 0) ? eGpuMode.Off : (_useGpuMenuItem.Checked ? eGpuMode.Auto : eGpuMode.Off);
+
 						Log.Info("Initial plot {0}x{1}, {2} iterations, {3} x{4}, SIMD {5}", picFractal.Width, picFractal.Height,
 							DEFAULT_ITERATIONS, DEFAULT_CYCLE_TYPE, DEFAULT_CYCLE_FACTOR, MandelSimd.Description);
 						_plot.CalcPlot(_recalcAll);
@@ -186,6 +222,8 @@ namespace MtFract
 						//Benchmark mode: the initial plot is the warm-up, then time Program.BenchRuns renders
 						if (Program.BenchRuns > 0)
 						{
+							MultiRect r = _plot.ComplexRect;
+							_benchFullRect = new MultiRect(r.x0D, r.y0D, r.widthD, r.heightD);
 							_benchTimer = new System.Windows.Forms.Timer();
 							_benchTimer.Interval = 50;
 							_benchTimer.Tick += benchTimer_Tick;
@@ -1231,31 +1269,61 @@ namespace MtFract
 					_benchResultReady = false;
 
 					double ms = _plot.LastRenderTime.TotalMilliseconds;
-					if (_benchRendersDone > 0)		//render 0 is the warm-up
+					if (_benchRendersDone > 0)		//render 0 of each phase is the warm-up
 						_benchTimesMs.Add(ms);
-					Log.Info("Bench render {0}: {1:0} ms{2}", _benchRendersDone, ms, _benchRendersDone == 0 ? " (warm-up)" : "");
+					Log.Info("Bench {0}: render {1}: {2:0} ms on {3}{4}", _benchPhases[_benchPhase].view, _benchRendersDone,
+						ms, _plot.LastEngine, _benchRendersDone == 0 ? " (warm-up)" : "");
 					_benchRendersDone++;
 
-					if (_benchTimesMs.Count >= Program.BenchRuns)
+					if (_benchTimesMs.Count < Program.BenchRuns)
 					{
-						writeBenchResults(_benchView == 0 ? "full" : "zoom");
-						if (_benchView == 0)
-						{
-							//second view: render the zoomed area (that first render is its warm-up)
-							_benchView = 1;
-							_benchTimesMs.Clear();
-							_benchRendersDone = 0;
-							_plot.ResetPlotBoundary(BENCH_ZOOM_RECT);
-							return;
-						}
+						//render the same view again
+						_recalcAll = true;
+						RenderNextPlot();
+						return;
+					}
+
+					//phase done: write its line
+					var phase = _benchPhases[_benchPhase];
+					string diff = "";
+					if (phase.mode != eGpuMode.Off)
+					{
+						_benchCpuSnapshots.TryGetValue(phase.view, out int[][] cpuSnapshot);
+						long diffs = _plot.CountDifferences(cpuSnapshot);
+						double total = (double)picFractal.Width * picFractal.Height;
+						diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
+							"  differs from CPU {0} px ({1:0.000}%)", diffs, 100.0 * diffs / total);
+					}
+					else if (!_benchCpuSnapshots.ContainsKey(phase.view))
+					{
+						_benchCpuSnapshots[phase.view] = _plot.SnapshotIterations();
+					}
+					writeBenchResults(phase.view, diff);
+
+					//next phase (skip GPU phases when there's no GPU)
+					do { _benchPhase++; }
+					while (_benchPhase < _benchPhases.Length && _benchPhases[_benchPhase].mode != eGpuMode.Off && !MandelGpu.IsAvailable);
+					if (_benchPhase >= _benchPhases.Length)
+					{
 						_benchTimer.Stop();
 						this.Close();
 						return;
 					}
 
-					//render the same view again
-					_recalcAll = true;
-					RenderNextPlot();
+					var next = _benchPhases[_benchPhase];
+					_plot.GpuMode = next.mode;
+					_benchTimesMs.Clear();
+					_benchRendersDone = 0;
+					if (next.view != phase.view)
+					{
+						//new view (that first render is the phase's warm-up)
+						_plot.ResetPlotBoundary(next.view == "zoom" ? BENCH_ZOOM_RECT : _benchFullRect);
+					}
+					else
+					{
+						_recalcAll = true;
+						RenderNextPlot();
+					}
 				}
 				catch (Exception ex)
 				{
@@ -1265,9 +1333,9 @@ namespace MtFract
 				}
 			}
 
-			private void writeBenchResults(string viewName)
+			private void writeBenchResults(string viewName, string diff)
 			{
-				//appends one line per benchmark run to "MtFract bench.txt" next to the exe
+				//appends one line per benchmark phase to "MtFract bench.txt" next to the exe
 				double best = double.MaxValue, total = 0;
 				foreach (double ms in _benchTimesMs)
 				{
@@ -1282,16 +1350,26 @@ namespace MtFract
 				string config = "Release";
 #endif
 				string line = string.Format(System.Globalization.CultureInfo.InvariantCulture,
-					"{0:yyyy-MM-dd HH:mm:ss}  view {16}  {1}  .NET {2}  {3} cores  {4}x{5}  {6} iter  {7}  {8} x{9}  {10}  best {11:0} ms  avg {12:0} ms  {13:0.00} MPix/s  runs [{14}]  checksum {15:X16}  simd {17}",
+					"{0:yyyy-MM-dd HH:mm:ss}  view {16}  {1}  .NET {2}  {3} cores  {4}x{5}  {6} iter  {7}  {8} x{9}  {10}  best {11:0.0} ms  avg {12:0.0} ms  {13:0.00} MPix/s  runs [{14}]  checksum {15:X16}  engine {17}{18}",
 					DateTime.Now, config, Environment.Version, Environment.ProcessorCount,
 					picFractal.Width, picFractal.Height, _params.NumIter, _plot.DataType,
 					_colors.CycleType, _colors.CycleFactor, Path.GetFileName(_colors.ColorFile),
 					best, avg, mpix / (best / 1000.0),
-					string.Join(", ", _benchTimesMs.ConvertAll(ms => ms.ToString("0", System.Globalization.CultureInfo.InvariantCulture))),
-					_plot.IterationChecksum(), viewName, MandelSimd.Description);
+					string.Join(", ", _benchTimesMs.ConvertAll(ms => ms.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))),
+					_plot.IterationChecksum(), viewName, _plot.LastEngine, diff);
 				string file = Path.Combine(AppContext.BaseDirectory, "MtFract bench.txt");
 				File.AppendAllText(file, line + Environment.NewLine);
 				Log.Info("Bench: " + line);
+			}
+
+			private void useGpuMenuItem_CheckedChanged(object sender, EventArgs e)
+			{
+				//Options > Use GPU: GPU for shallow views (Auto), or CPU only
+				if (_plot != null)
+				{
+					_plot.GpuMode = _useGpuMenuItem.Checked ? eGpuMode.Auto : eGpuMode.Off;
+					Log.Info("Use GPU: {0}", _useGpuMenuItem.Checked);
+				}
 			}
 
 			//Event Handlers

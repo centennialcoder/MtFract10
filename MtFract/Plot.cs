@@ -48,6 +48,14 @@ namespace MtFract
 			ZoomOut = 2,
 		}
 
+		public enum eGpuMode
+		{
+			Off = 0,		//always render on the CPU
+			Auto = 1,		//GPU when the view is shallow enough for float precision
+			Always = 2,		//GPU (float) whenever possible (for testing)
+			AlwaysDouble = 3,	//GPU in double precision (for testing)
+		}
+
 		public enum eDataType
 		{
 			Double = 1,
@@ -108,8 +116,21 @@ namespace MtFract
 			private int _pixStride, _pixW, _pixH;
 			private volatile bool _pixDirty;
 
-			//imaginary value of each row for the current render (double mode)
+			//imaginary value of each row / real value of each column for the current render (double mode)
 			private double[] _rowY;
+			private double[] _colX;
+
+			//GPU rendering
+			private eGpuMode _gpuMode = eGpuMode.Off;
+			private string _lastEngine = "";
+
+			/// <summary>
+			/// Auto mode uses the GPU (float) only when the distance between pixels is at least this fraction
+			/// of the size of the coordinates. Float has about 7 significant digits, so deeper views use the CPU.
+			/// Measured at 1920x1080: the full view (about 1.2e-3) differs from the CPU in 0.2% of pixels,
+			/// Mark's zoomed view (about 3.8e-6) in 10.5%.
+			/// </summary>
+			public const double GPU_MIN_RELATIVE_STEP = 1e-3;
 			private Coloring _colorLookup;				//coloring scheme
 
 			//flags and status
@@ -148,6 +169,19 @@ namespace MtFract
 			public MultiRect ComplexRect
 			{
 				get { return _complexRect; }
+			}
+
+			/// <summary>When to render on the GPU (see eGpuMode).</summary>
+			public eGpuMode GpuMode
+			{
+				get { return _gpuMode; }
+				set { _gpuMode = value; }
+			}
+
+			/// <summary>What rendered the last plot, e.g. "GPU float (NVIDIA GeForce RTX 4060)" or "CPU AVX-512 x8".</summary>
+			public string LastEngine
+			{
+				get { return _lastEngine; }
 			}
 
 			public bool IsAa
@@ -461,6 +495,47 @@ namespace MtFract
 					}
 				}
 				return hash;
+			}
+
+			/// <summary>Copy of every pixel's iteration count (used by the benchmark to compare CPU and GPU).</summary>
+			public int[][] SnapshotIterations()
+			{
+				if (plot == null) return null;
+				int[][] copy = new int[plot.Length][];
+				for (int col = 0; col < plot.Length; col++)
+					copy[col] = (int[])plot[col]?.Clone();
+				return copy;
+			}
+
+			/// <summary>Number of pixels whose iteration count differs from an earlier snapshot.</summary>
+			public long CountDifferences(int[][] other)
+			{
+				long diffs = 0;
+				if (plot == null || other == null) return -1;
+				for (int col = 0; col < Math.Min(plot.Length, other.Length); col++)
+				{
+					int[] a = plot[col], b = other[col];
+					if (a == null || b == null) continue;
+					for (int row = 0; row < Math.Min(a.Length, b.Length); row++)
+						if (a[row] != b[row]) diffs++;
+				}
+				return diffs;
+			}
+
+			private bool UseGpuForThisRender()
+			{
+				if (_gpuMode == eGpuMode.Off || _dataType != eDataType.Double || !MandelGpu.IsAvailable)
+					return false;
+				if (_gpuMode == eGpuMode.Always || _gpuMode == eGpuMode.AlwaysDouble)
+					return true;
+
+				//Auto: float has ~7 digits, so pixels must be far enough apart compared to the coordinates' size
+				double stepX = Math.Abs((double)iterStep.xD);
+				double stepY = Math.Abs((double)iterStep.yD);
+				double size = Math.Max(
+					Math.Max(Math.Abs((double)_complexRect.x0D), Math.Abs((double)_complexRect.bottomRightD.x)),
+					Math.Max(Math.Abs((double)_complexRect.y0D), Math.Abs((double)_complexRect.bottomRightD.y)));
+				return Math.Min(stepX, stepY) >= GPU_MIN_RELATIVE_STEP * Math.Max(size, 1e-3);
 			}
 
 			public void CalcPlot(bool bRecalcAll)
@@ -954,8 +1029,41 @@ namespace MtFract
 						startCol = continueCol;
 					}
 
+					//GPU: render the whole picture at once (falls back to the CPU below if it can't)
+					bool gpuDone = false;
+					if (!bContinue && UseGpuForThisRender())
+					{
+						int width = PlotRect.Width;
+						if (_colX == null || _colX.Length != width)
+							_colX = new double[width];
+						for (int col = 0; col < width; col++)
+							_colX[col] = (double)(_complexRect.x0D + iterStep.xD * col);
+
+						int[] counts = new int[width * height];
+						bool gpuDouble = (_gpuMode == eGpuMode.AlwaysDouble);
+						gpuDone = MandelGpu.TryRender(_colX, _rowY, _numIterations, counts,
+							() => RenderStatus != eRenderStatus.Render_InProgress, gpuDouble);
+						if (gpuDone)
+						{
+							//split into columns and color them (on the CPU, in parallel)
+							Parallel.For(0, width, col =>
+							{
+								int[] column = new int[height];
+								for (int row = 0, idx = col; row < height; row++, idx += width)
+									column[row] = counts[idx];
+								nextPlot[col] = column;
+								SetColPixelsInBmp(col, column);
+							});
+							_lastEngine = (gpuDouble ? "GPU double (" : "GPU float (") + MandelGpu.DeviceName + ")";
+						}
+					}
+
+					ParallelLoopResult result = default;
+					if (!gpuDone)
+					{
+					_lastEngine = (_dataType == eDataType.Double) ? "CPU " + MandelSimd.Description : "CPU " + _dataType;
 					Console.WriteLine(string.Format("Starting CalcMandelColumns from {0} to {1}", startCol, PlotRect.Width - 1));
-					ParallelLoopResult result =
+					result =
 						Parallel.For(startCol, PlotRect.Width, (col, ColState) =>
 
 					//for (col = startCol; col < PlotRect.Width; col++)			//for each column in plot
@@ -982,6 +1090,7 @@ namespace MtFract
 
 					}	//close lambda expression
 					);	//close parallel For
+					}	//close CPU path
 
 					//now we are finished 
 					int lastCol;
@@ -994,7 +1103,7 @@ namespace MtFract
 					_lastRenderTime = _renderWatch.Elapsed + RenderTimePartial;
 
 					//did we finish?
-					if (result.IsCompleted)
+					if (gpuDone || result.IsCompleted)
 					{	//we finished
 						lastCol = PlotRect.Width;
 						//clear partials
@@ -1002,16 +1111,15 @@ namespace MtFract
 						continueCol = 0;
 						ResetPanZoom();
 						forceTotalRecalc = false;
-						OnRenderFinishedEvent(new EventArgs());
-						//SetRenderStatus(eRenderStatus.Render_Finished);
-						Log.Info("CalcNextPlot Finished");
 
-						//copy from nextPlot to plot
+						//copy from nextPlot to plot (before telling the GUI we're done)
 						for (int col = startCol; col < lastCol; col++)
 						{
 							plot[col] = nextPlot[col];
 						}
-						Log.Info("Copied plot to nextPlot");
+						Log.Info("Render finished in {0:0} ms on {1}", _lastRenderTime.TotalMilliseconds, _lastEngine);
+
+						OnRenderFinishedEvent(new EventArgs());
 					}
 					else
 					{
@@ -1035,6 +1143,7 @@ namespace MtFract
 				catch (Exception ex) { cErrlog.Log(ex);}
 			}
 
+			[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
 			private int[] CalcSingleColumn(int curCol, MultiFloat rVal)
 			{
 				//calculate all points (i axis) for a single column in Mandelbrot plot - returning that column
@@ -1169,6 +1278,7 @@ namespace MtFract
 				return colOut;
 			}
 
+			[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
 			private void SetColPixelsInBmp(int col, int[] MandVal)
 			{
 				//Set pixels for this col in the pixel buffer using color mapping.
@@ -1246,6 +1356,7 @@ namespace MtFract
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}
 
+			[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
 			private int MandNumber(double r0, double i0, int RenderDepth)
 			{	//tests Complex number C to determine if it is in Mandelbrot set
 				//limit n-> inf  Cn = Cn-1 ^ 2 + C0
