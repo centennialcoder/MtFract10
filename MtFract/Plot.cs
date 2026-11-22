@@ -843,8 +843,9 @@ namespace MtFract
 							break;
 					}
 
-					//aspect ratio
-					if (DataType == eDataType.Decimal)
+					//aspect ratio: in decimal, as always (so Double pictures stay bit-for-bit the same),
+					//except for deep Perturbation views, which are far smaller than decimal can hold
+					if (DataType != eDataType.Perturbation || _complexRect.height >= 1e-15)
 					{
 						if (_complexRect.widthD < _complexRect.heightD * PlotRect.Width / PlotRect.Height)
 						{ _complexRect.widthD = _complexRect.heightD * PlotRect.Width / PlotRect.Height; }

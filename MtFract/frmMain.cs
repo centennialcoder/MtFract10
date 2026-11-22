@@ -93,17 +93,24 @@ namespace MtFract
 			private int _benchRendersDone;
 			private int _benchPhase;	//index into _benchPhases
 			private System.Collections.Generic.Dictionary<string, int[][]> _benchCpuSnapshots =
-				new System.Collections.Generic.Dictionary<string, int[][]>();	//CPU picture of each view, to compare the GPU against
+				new System.Collections.Generic.Dictionary<string, int[][]>();	//first picture of each view, to compare later phases against
+			private System.Collections.Generic.Dictionary<string, string> _benchSnapshotEngine =
+				new System.Collections.Generic.Dictionary<string, string>();	//what rendered that first picture, e.g. "CPU Double"
 			private MultiRect _benchFullRect;	//the full-set view, to come back to it
 
-			//benchmark phases: both views on the CPU, then on the GPU in float, then on the GPU in double.
-			//GPU phases are skipped if there's no GPU.
-			private static readonly (string view, eGpuMode mode)[] _benchPhases =
+			//benchmark phases: both views on the CPU, then on the GPU in float, then on the GPU in double,
+			//then the deep view in Decimal and in Perturbation. GPU phases are skipped if there's no GPU.
+			//Each later phase of a view is compared pixel by pixel with that view's first phase.
+			private static readonly (string view, eGpuMode mode, eDataType type)[] _benchPhases =
 			{
-				("full", eGpuMode.Off), ("zoom", eGpuMode.Off),
-				("full", eGpuMode.Always), ("zoom", eGpuMode.Always),
-				("full", eGpuMode.AlwaysDouble), ("zoom", eGpuMode.AlwaysDouble),
+				("full", eGpuMode.Off, eDataType.Double), ("zoom", eGpuMode.Off, eDataType.Double),
+				("full", eGpuMode.Always, eDataType.Double), ("zoom", eGpuMode.Always, eDataType.Double),
+				("full", eGpuMode.AlwaysDouble, eDataType.Double), ("zoom", eGpuMode.AlwaysDouble, eDataType.Double),
+				("deep", eGpuMode.Off, eDataType.Decimal), ("deep", eGpuMode.Off, eDataType.Perturbation),
 			};
+
+			/// <summary>Decimal renders of the deep view take many seconds each, so that phase times fewer of them.</summary>
+			private const int BENCH_DECIMAL_MAX_RUNS = 2;
 
 			//Options > Use GPU menu item
 			private ToolStripMenuItem _useGpuMenuItem;
@@ -115,6 +122,14 @@ namespace MtFract
 			//same real-axis width as Mark's 3840x2016 view, height set for the 1920x1080 benchmark picture
 			private static readonly MultiRect BENCH_ZOOM_RECT = new MultiRect(
 				-0.75267174565257m, 0.06100460532058379125m, 0.0054820345786822m, 0.0030836444505087375m);
+
+			//Benchmark view 3 (deep): 1e-20 wide (16:9) on the boundary near the cardioid's neck,
+			//center (-0.7490318468897227795388033808, 0.0601946905131236941126528008).
+			//Iteration counts 1,691 to 3,774 at 4096, none inside the set. Deep enough that double can't
+			//render it, shallow enough that Decimal (28 digits) still can, so the two can be compared.
+			private static readonly MultiRect BENCH_DEEP_RECT = new MultiRect(
+				-0.7490318468897227795438033808m, 0.0601946905131236941154653008m,
+				0.00000000000000000001m, 0.000000000000000000005625m);
 
 		#endregion //Private Variables
 
@@ -1305,7 +1320,9 @@ namespace MtFract
 						ms, _plot.LastEngine, _benchRendersDone == 0 ? " (warm-up)" : "");
 					_benchRendersDone++;
 
-					if (_benchTimesMs.Count < Program.BenchRuns)
+					int runsWanted = (_benchPhases[_benchPhase].type == eDataType.Decimal)
+						? Math.Min(Program.BenchRuns, BENCH_DECIMAL_MAX_RUNS) : Program.BenchRuns;
+					if (_benchTimesMs.Count < runsWanted)
 					{
 						//render the same view again
 						_recalcAll = true;
@@ -1316,17 +1333,18 @@ namespace MtFract
 					//phase done: write its line
 					var phase = _benchPhases[_benchPhase];
 					string diff = "";
-					if (phase.mode != eGpuMode.Off)
+					if (_benchCpuSnapshots.TryGetValue(phase.view, out int[][] firstSnapshot))
 					{
-						_benchCpuSnapshots.TryGetValue(phase.view, out int[][] cpuSnapshot);
-						long diffs = _plot.CountDifferences(cpuSnapshot);
+						//compare with this view's first phase (CPU Double, or Decimal for the deep view)
+						long diffs = _plot.CountDifferences(firstSnapshot);
 						double total = (double)picFractal.Width * picFractal.Height;
 						diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
-							"  differs from CPU {0} px ({1:0.000}%)", diffs, 100.0 * diffs / total);
+							"  differs from {0} {1} px ({2:0.000}%)", _benchSnapshotEngine[phase.view], diffs, 100.0 * diffs / total);
 					}
-					else if (!_benchCpuSnapshots.ContainsKey(phase.view))
+					else
 					{
 						_benchCpuSnapshots[phase.view] = _plot.SnapshotIterations();
+						_benchSnapshotEngine[phase.view] = "CPU " + phase.type;
 					}
 					writeBenchResults(phase.view, diff);
 
@@ -1342,12 +1360,16 @@ namespace MtFract
 
 					var next = _benchPhases[_benchPhase];
 					_plot.GpuMode = next.mode;
+					setDataType(next.type);
 					_benchTimesMs.Clear();
 					_benchRendersDone = 0;
 					if (next.view != phase.view)
 					{
 						//new view (that first render is the phase's warm-up)
-						_plot.ResetPlotBoundary(next.view == "zoom" ? BENCH_ZOOM_RECT : _benchFullRect);
+						MultiRect viewRect = next.view == "zoom" ? BENCH_ZOOM_RECT : next.view == "deep" ? BENCH_DEEP_RECT : _benchFullRect;
+						MultiRect copy = new MultiRect();
+						copy.Copy(viewRect);		//the plot changes the rectangle it is given
+						_plot.ResetPlotBoundary(copy);
 					}
 					else
 					{
