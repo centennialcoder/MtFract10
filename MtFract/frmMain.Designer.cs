@@ -57,7 +57,6 @@
 			this.colorsToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
 			this.precisionToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
 			this.doubleToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
-			this.decimalToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
 			this.toolStrip1 = new System.Windows.Forms.ToolStrip();
 			this.btnRender = new System.Windows.Forms.ToolStripButton();
 			this.btnRestart = new System.Windows.Forms.ToolStripButton();
@@ -276,8 +275,7 @@
 			// precisionToolStripMenuItem
 			// 
 			this.precisionToolStripMenuItem.DropDownItems.AddRange(new System.Windows.Forms.ToolStripItem[] {
-			this.doubleToolStripMenuItem,
-			this.decimalToolStripMenuItem});
+			this.doubleToolStripMenuItem});
 			this.precisionToolStripMenuItem.Name = "precisionToolStripMenuItem";
 			this.precisionToolStripMenuItem.Size = new System.Drawing.Size(133, 22);
 			this.precisionToolStripMenuItem.Text = "Precision";
@@ -288,13 +286,6 @@
 			this.doubleToolStripMenuItem.Size = new System.Drawing.Size(117, 22);
 			this.doubleToolStripMenuItem.Text = "Double";
 			this.doubleToolStripMenuItem.Click += new System.EventHandler(this.doubleToolStripMenuItem_Click);
-			// 
-			// decimalToolStripMenuItem
-			// 
-			this.decimalToolStripMenuItem.Name = "decimalToolStripMenuItem";
-			this.decimalToolStripMenuItem.Size = new System.Drawing.Size(117, 22);
-			this.decimalToolStripMenuItem.Text = "Decimal";
-			this.decimalToolStripMenuItem.Click += new System.EventHandler(this.decimalToolStripMenuItem_Click);
 			// 
 			// toolStrip1
 			// 
@@ -433,7 +424,6 @@
 		private System.Windows.Forms.ToolStripMenuItem colorsToolStripMenuItem;
 		private System.Windows.Forms.ToolStripMenuItem precisionToolStripMenuItem;
 		private System.Windows.Forms.ToolStripMenuItem doubleToolStripMenuItem;
-		private System.Windows.Forms.ToolStripMenuItem decimalToolStripMenuItem;
 		private System.Windows.Forms.ToolStrip toolStrip1;
 		private System.Windows.Forms.ToolStripButton btnRender;
 		internal System.Windows.Forms.ToolStripButton btnRestart;

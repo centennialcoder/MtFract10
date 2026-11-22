@@ -13,12 +13,19 @@
 // Glitches (where d stops being small compared with z) are avoided by rebasing (Zhuoran, 2021):
 // whenever |z| < |d|, or the reference orbit runs out, set d = z and restart the reference at Z(0) = 0.
 //
+// SIMD: 8 pixels at a time (AVX-512; 4 with AVX2). Each lane has its own position in the reference orbit
+// (read with AVX2 gather instructions), rebases on its own, and gets the next pixel of the column as soon
+// as its pixel finishes, so no lane waits for slow neighbors. The operations are the same, in the same
+// order (no fused multiply-add), as the scalar Iterate, so the counts are bit-for-bit identical.
+//
 // The iteration counts match the scalar Plot.MandNumber definition: z(1) = c, the count is the first n
 // with |z(n)|^2 >= 4, or maxIter if that never happens before n reaches maxIter.
 
 using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace MtFract
 {
@@ -132,6 +139,34 @@ namespace MtFract
 
 	public static class MandelPerturb
 	{
+		/// <summary>Pixels per instruction on this machine: 8 (AVX-512), 4 (AVX2) or 1. Gathers need AVX2.</summary>
+		public static readonly int HardwareLanes =
+			!Avx2.IsSupported ? 1 :
+			Vector512.IsHardwareAccelerated ? 8 : 4;
+
+		/// <summary>
+		/// Lanes to use: 0 = best for this machine, 1 = scalar, 4 = AVX2, 8 = AVX-512, 16 = AVX-512 with two
+		/// independent groups of 8 in flight (hides the latency of the reference-orbit gathers).
+		/// The benchmark sets it to compare the loops (they must all give identical counts).
+		/// </summary>
+		public static int ForceLanes = 0;
+
+		/// <summary>Lanes actually used.</summary>
+		public static int Lanes
+		{
+			get
+			{
+				int want = ForceLanes == 0 ? (HardwareLanes == 8 ? 16 : HardwareLanes) : ForceLanes;
+				if (want >= 8 && HardwareLanes < 8) want = HardwareLanes;
+				if (want == 4 && HardwareLanes < 4) want = 1;
+				return want;
+			}
+		}
+
+		/// <summary>Short description for logs and the benchmark file.</summary>
+		public static string Description =>
+			Lanes == 16 ? "AVX-512 2x8" : Lanes == 8 ? "AVX-512 x8" : Lanes == 4 ? "AVX2 x4" : "scalar";
+
 		/// <summary>
 		/// Iteration count for the pixel at c = reference + (dcr, dci).
 		/// </summary>
@@ -186,10 +221,365 @@ namespace MtFract
 			double stepX, double stepY, Span<int> counts, int maxIter)
 		{
 			double dcr = (col - refCol) * stepX;
+			if (orbit.Length >= 2)
+			{
+				int lanes = Lanes;
+				if (lanes == 16) { Column512x2(orbit, dcr, refRow, stepY, counts, maxIter); return; }
+				if (lanes == 8) { Column512(orbit, dcr, refRow, stepY, counts, maxIter); return; }
+				if (lanes == 4) { Column256(orbit, dcr, refRow, stepY, counts, maxIter); return; }
+			}
 			for (int row = 0; row < counts.Length; row++)
 			{
 				double dci = -(row - refRow) * stepY;
 				counts[row] = Iterate(orbit, dcr, dci, maxIter);
+			}
+		}
+
+		/// <summary>dc (imaginary) of a row: the same expression as the scalar loop, so the values match exactly.</summary>
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		private static double RowDci(int row, int refRow, double stepY) => -(row - refRow) * stepY;
+
+		/// <summary>One column, 8 pixels at a time with AVX-512 arithmetic (gathers done as two AVX2 gathers).</summary>
+		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
+		private static unsafe void Column512(ReferenceOrbit orbit, double dcr, int refRow, double stepY,
+			Span<int> counts, int maxIter)
+		{
+			const int L = 8;
+			int rows = counts.Length;
+			Vector512<double> two = Vector512.Create(2.0);
+			Vector512<double> four = Vector512.Create(4.0);
+			Vector512<double> vdcr = Vector512.Create(dcr);
+			Vector512<long> one = Vector512.Create(1L);
+			Vector512<long> vLast = Vector512.Create((long)(orbit.Length - 1));
+			Vector512<long> vMax = Vector512.Create((long)maxIter);
+
+			//per lane: pixel's difference from the reference, the reference value Z(m), position m, count n
+			Vector512<double> dzr = Vector512<double>.Zero, dzi = Vector512<double>.Zero;
+			Vector512<double> zr0 = Vector512<double>.Zero, zi0 = Vector512<double>.Zero;
+			Vector512<double> dci = Vector512<double>.Zero;
+			Vector512<long> m = Vector512<long>.Zero, n = Vector512<long>.Zero;
+
+			int* laneRow = stackalloc int[L];
+			int nextRow = 0;
+			uint active = 0;
+			for (int lane = 0; lane < L; lane++)
+			{
+				if (nextRow < rows)
+				{
+					laneRow[lane] = nextRow;
+					dci = dci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+					active |= 1u << lane;
+					nextRow++;
+				}
+				else laneRow[lane] = -1;
+			}
+
+			fixed (double* pZr = orbit.Zr, pZi = orbit.Zi)
+			{
+				while (active != 0)
+				{
+					//d = 2 Z d + d^2 + dc  (same operations and order as Iterate)
+					Vector512<double> ndr = two * (zr0 * dzr - zi0 * dzi) + (dzr * dzr - dzi * dzi) + vdcr;
+					Vector512<double> ndi = two * (zr0 * dzi + zi0 * dzr) + two * dzr * dzi + dci;
+					dzr = ndr;
+					dzi = ndi;
+					m += one;
+					n += one;
+
+					//Z(m) for each lane
+					zr0 = Vector512.Create(
+						Avx2.GatherVector256(pZr, m.GetLower(), 8),
+						Avx2.GatherVector256(pZr, m.GetUpper(), 8));
+					zi0 = Vector512.Create(
+						Avx2.GatherVector256(pZi, m.GetLower(), 8),
+						Avx2.GatherVector256(pZi, m.GetUpper(), 8));
+
+					Vector512<double> zr = zr0 + dzr;
+					Vector512<double> zi = zi0 + dzi;
+					Vector512<double> mag = zr * zr + zi * zi;
+
+					//finished: escaped, or out of iterations
+					Vector512<double> doneMask = Vector512.GreaterThanOrEqual(mag, four)
+						| Vector512.GreaterThanOrEqual(n, vMax).AsDouble();
+					uint done = (uint)doneMask.ExtractMostSignificantBits() & active;
+
+					//rebase: |z| < |d|, or the reference ran out
+					Vector512<double> rebase = Vector512.LessThan(mag, dzr * dzr + dzi * dzi)
+						| Vector512.Equals(m, vLast).AsDouble();
+					dzr = Vector512.ConditionalSelect(rebase, zr, dzr);
+					dzi = Vector512.ConditionalSelect(rebase, zi, dzi);
+					zr0 = Vector512.ConditionalSelect(rebase, Vector512<double>.Zero, zr0);
+					zi0 = Vector512.ConditionalSelect(rebase, Vector512<double>.Zero, zi0);
+					m = Vector512.ConditionalSelect(rebase.AsInt64(), Vector512<long>.Zero, m);
+
+					//store finished pixels, start the next ones
+					while (done != 0)
+					{
+						int lane = System.Numerics.BitOperations.TrailingZeroCount(done);
+						done &= done - 1;
+						counts[laneRow[lane]] = (int)n.GetElement(lane);
+
+						dzr = dzr.WithElement(lane, 0.0);
+						dzi = dzi.WithElement(lane, 0.0);
+						zr0 = zr0.WithElement(lane, 0.0);
+						zi0 = zi0.WithElement(lane, 0.0);
+						m = m.WithElement(lane, 0L);
+						n = n.WithElement(lane, 0L);
+						if (nextRow < rows)
+						{
+							laneRow[lane] = nextRow;
+							dci = dci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+							nextRow++;
+						}
+						else
+						{	//no pixels left: the lane idles (follows the reference with d = 0)
+							laneRow[lane] = -1;
+							dci = dci.WithElement(lane, 0.0);
+							active &= ~(1u << lane);
+						}
+					}
+				}
+			}
+		}
+
+		/// <summary>
+		/// One column, two independent groups of 8 pixels (A and B) per loop. Each group's next step waits for
+		/// its gathers; interleaving two groups gives the CPU other work during that wait.
+		/// Same arithmetic as Column512, so the same counts.
+		/// </summary>
+		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
+		private static unsafe void Column512x2(ReferenceOrbit orbit, double dcr, int refRow, double stepY,
+			Span<int> counts, int maxIter)
+		{
+			const int L = 8;
+			int rows = counts.Length;
+			Vector512<double> two = Vector512.Create(2.0);
+			Vector512<double> four = Vector512.Create(4.0);
+			Vector512<double> vdcr = Vector512.Create(dcr);
+			Vector512<long> one = Vector512.Create(1L);
+			Vector512<long> vLast = Vector512.Create((long)(orbit.Length - 1));
+			Vector512<long> vMax = Vector512.Create((long)maxIter);
+
+			Vector512<double> aDzr = Vector512<double>.Zero, aDzi = Vector512<double>.Zero;
+			Vector512<double> aZr0 = Vector512<double>.Zero, aZi0 = Vector512<double>.Zero;
+			Vector512<double> aDci = Vector512<double>.Zero;
+			Vector512<long> aM = Vector512<long>.Zero, aN = Vector512<long>.Zero;
+			Vector512<double> bDzr = Vector512<double>.Zero, bDzi = Vector512<double>.Zero;
+			Vector512<double> bZr0 = Vector512<double>.Zero, bZi0 = Vector512<double>.Zero;
+			Vector512<double> bDci = Vector512<double>.Zero;
+			Vector512<long> bM = Vector512<long>.Zero, bN = Vector512<long>.Zero;
+
+			int* aRow = stackalloc int[L];
+			int* bRow = stackalloc int[L];
+			int nextRow = 0;
+			uint aActive = 0, bActive = 0;
+			for (int lane = 0; lane < L; lane++)
+			{
+				if (nextRow < rows)
+				{
+					aRow[lane] = nextRow;
+					aDci = aDci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+					aActive |= 1u << lane;
+					nextRow++;
+				}
+				else aRow[lane] = -1;
+			}
+			for (int lane = 0; lane < L; lane++)
+			{
+				if (nextRow < rows)
+				{
+					bRow[lane] = nextRow;
+					bDci = bDci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+					bActive |= 1u << lane;
+					nextRow++;
+				}
+				else bRow[lane] = -1;
+			}
+
+			fixed (double* pZr = orbit.Zr, pZi = orbit.Zi)
+			{
+				while ((aActive | bActive) != 0)
+				{
+					//both groups' arithmetic, then both groups' gathers
+					Vector512<double> aNdr = two * (aZr0 * aDzr - aZi0 * aDzi) + (aDzr * aDzr - aDzi * aDzi) + vdcr;
+					Vector512<double> aNdi = two * (aZr0 * aDzi + aZi0 * aDzr) + two * aDzr * aDzi + aDci;
+					Vector512<double> bNdr = two * (bZr0 * bDzr - bZi0 * bDzi) + (bDzr * bDzr - bDzi * bDzi) + vdcr;
+					Vector512<double> bNdi = two * (bZr0 * bDzi + bZi0 * bDzr) + two * bDzr * bDzi + bDci;
+					aDzr = aNdr; aDzi = aNdi;
+					bDzr = bNdr; bDzi = bNdi;
+					aM += one; aN += one;
+					bM += one; bN += one;
+
+					aZr0 = Vector512.Create(Avx2.GatherVector256(pZr, aM.GetLower(), 8), Avx2.GatherVector256(pZr, aM.GetUpper(), 8));
+					aZi0 = Vector512.Create(Avx2.GatherVector256(pZi, aM.GetLower(), 8), Avx2.GatherVector256(pZi, aM.GetUpper(), 8));
+					bZr0 = Vector512.Create(Avx2.GatherVector256(pZr, bM.GetLower(), 8), Avx2.GatherVector256(pZr, bM.GetUpper(), 8));
+					bZi0 = Vector512.Create(Avx2.GatherVector256(pZi, bM.GetLower(), 8), Avx2.GatherVector256(pZi, bM.GetUpper(), 8));
+
+					Vector512<double> aZr = aZr0 + aDzr, aZi = aZi0 + aDzi;
+					Vector512<double> bZr = bZr0 + bDzr, bZi = bZi0 + bDzi;
+					Vector512<double> aMag = aZr * aZr + aZi * aZi;
+					Vector512<double> bMag = bZr * bZr + bZi * bZi;
+
+					uint aDone = (uint)(Vector512.GreaterThanOrEqual(aMag, four)
+						| Vector512.GreaterThanOrEqual(aN, vMax).AsDouble()).ExtractMostSignificantBits() & aActive;
+					uint bDone = (uint)(Vector512.GreaterThanOrEqual(bMag, four)
+						| Vector512.GreaterThanOrEqual(bN, vMax).AsDouble()).ExtractMostSignificantBits() & bActive;
+
+					Vector512<double> aRebase = Vector512.LessThan(aMag, aDzr * aDzr + aDzi * aDzi) | Vector512.Equals(aM, vLast).AsDouble();
+					Vector512<double> bRebase = Vector512.LessThan(bMag, bDzr * bDzr + bDzi * bDzi) | Vector512.Equals(bM, vLast).AsDouble();
+					aDzr = Vector512.ConditionalSelect(aRebase, aZr, aDzr);
+					aDzi = Vector512.ConditionalSelect(aRebase, aZi, aDzi);
+					aZr0 = Vector512.ConditionalSelect(aRebase, Vector512<double>.Zero, aZr0);
+					aZi0 = Vector512.ConditionalSelect(aRebase, Vector512<double>.Zero, aZi0);
+					aM = Vector512.ConditionalSelect(aRebase.AsInt64(), Vector512<long>.Zero, aM);
+					bDzr = Vector512.ConditionalSelect(bRebase, bZr, bDzr);
+					bDzi = Vector512.ConditionalSelect(bRebase, bZi, bDzi);
+					bZr0 = Vector512.ConditionalSelect(bRebase, Vector512<double>.Zero, bZr0);
+					bZi0 = Vector512.ConditionalSelect(bRebase, Vector512<double>.Zero, bZi0);
+					bM = Vector512.ConditionalSelect(bRebase.AsInt64(), Vector512<long>.Zero, bM);
+
+					while (aDone != 0)
+					{
+						int lane = System.Numerics.BitOperations.TrailingZeroCount(aDone);
+						aDone &= aDone - 1;
+						counts[aRow[lane]] = (int)aN.GetElement(lane);
+						aDzr = aDzr.WithElement(lane, 0.0);
+						aDzi = aDzi.WithElement(lane, 0.0);
+						aZr0 = aZr0.WithElement(lane, 0.0);
+						aZi0 = aZi0.WithElement(lane, 0.0);
+						aM = aM.WithElement(lane, 0L);
+						aN = aN.WithElement(lane, 0L);
+						if (nextRow < rows)
+						{
+							aRow[lane] = nextRow;
+							aDci = aDci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+							nextRow++;
+						}
+						else
+						{
+							aRow[lane] = -1;
+							aDci = aDci.WithElement(lane, 0.0);
+							aActive &= ~(1u << lane);
+						}
+					}
+					while (bDone != 0)
+					{
+						int lane = System.Numerics.BitOperations.TrailingZeroCount(bDone);
+						bDone &= bDone - 1;
+						counts[bRow[lane]] = (int)bN.GetElement(lane);
+						bDzr = bDzr.WithElement(lane, 0.0);
+						bDzi = bDzi.WithElement(lane, 0.0);
+						bZr0 = bZr0.WithElement(lane, 0.0);
+						bZi0 = bZi0.WithElement(lane, 0.0);
+						bM = bM.WithElement(lane, 0L);
+						bN = bN.WithElement(lane, 0L);
+						if (nextRow < rows)
+						{
+							bRow[lane] = nextRow;
+							bDci = bDci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+							nextRow++;
+						}
+						else
+						{
+							bRow[lane] = -1;
+							bDci = bDci.WithElement(lane, 0.0);
+							bActive &= ~(1u << lane);
+						}
+					}
+				}
+			}
+		}
+
+		/// <summary>One column, 4 pixels at a time with AVX2.</summary>
+		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
+		private static unsafe void Column256(ReferenceOrbit orbit, double dcr, int refRow, double stepY,
+			Span<int> counts, int maxIter)
+		{
+			const int L = 4;
+			int rows = counts.Length;
+			Vector256<double> two = Vector256.Create(2.0);
+			Vector256<double> four = Vector256.Create(4.0);
+			Vector256<double> vdcr = Vector256.Create(dcr);
+			Vector256<long> one = Vector256.Create(1L);
+			Vector256<long> vLast = Vector256.Create((long)(orbit.Length - 1));
+			Vector256<long> vMax = Vector256.Create((long)maxIter);
+
+			Vector256<double> dzr = Vector256<double>.Zero, dzi = Vector256<double>.Zero;
+			Vector256<double> zr0 = Vector256<double>.Zero, zi0 = Vector256<double>.Zero;
+			Vector256<double> dci = Vector256<double>.Zero;
+			Vector256<long> m = Vector256<long>.Zero, n = Vector256<long>.Zero;
+
+			int* laneRow = stackalloc int[L];
+			int nextRow = 0;
+			uint active = 0;
+			for (int lane = 0; lane < L; lane++)
+			{
+				if (nextRow < rows)
+				{
+					laneRow[lane] = nextRow;
+					dci = dci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+					active |= 1u << lane;
+					nextRow++;
+				}
+				else laneRow[lane] = -1;
+			}
+
+			fixed (double* pZr = orbit.Zr, pZi = orbit.Zi)
+			{
+				while (active != 0)
+				{
+					Vector256<double> ndr = two * (zr0 * dzr - zi0 * dzi) + (dzr * dzr - dzi * dzi) + vdcr;
+					Vector256<double> ndi = two * (zr0 * dzi + zi0 * dzr) + two * dzr * dzi + dci;
+					dzr = ndr;
+					dzi = ndi;
+					m += one;
+					n += one;
+
+					zr0 = Avx2.GatherVector256(pZr, m, 8);
+					zi0 = Avx2.GatherVector256(pZi, m, 8);
+
+					Vector256<double> zr = zr0 + dzr;
+					Vector256<double> zi = zi0 + dzi;
+					Vector256<double> mag = zr * zr + zi * zi;
+
+					Vector256<double> doneMask = Vector256.GreaterThanOrEqual(mag, four)
+						| Vector256.GreaterThanOrEqual(n, vMax).AsDouble();
+					uint done = doneMask.ExtractMostSignificantBits() & active;
+
+					Vector256<double> rebase = Vector256.LessThan(mag, dzr * dzr + dzi * dzi)
+						| Vector256.Equals(m, vLast).AsDouble();
+					dzr = Vector256.ConditionalSelect(rebase, zr, dzr);
+					dzi = Vector256.ConditionalSelect(rebase, zi, dzi);
+					zr0 = Vector256.ConditionalSelect(rebase, Vector256<double>.Zero, zr0);
+					zi0 = Vector256.ConditionalSelect(rebase, Vector256<double>.Zero, zi0);
+					m = Vector256.ConditionalSelect(rebase.AsInt64(), Vector256<long>.Zero, m);
+
+					while (done != 0)
+					{
+						int lane = System.Numerics.BitOperations.TrailingZeroCount(done);
+						done &= done - 1;
+						counts[laneRow[lane]] = (int)n.GetElement(lane);
+
+						dzr = dzr.WithElement(lane, 0.0);
+						dzi = dzi.WithElement(lane, 0.0);
+						zr0 = zr0.WithElement(lane, 0.0);
+						zi0 = zi0.WithElement(lane, 0.0);
+						m = m.WithElement(lane, 0L);
+						n = n.WithElement(lane, 0L);
+						if (nextRow < rows)
+						{
+							laneRow[lane] = nextRow;
+							dci = dci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+							nextRow++;
+						}
+						else
+						{
+							laneRow[lane] = -1;
+							dci = dci.WithElement(lane, 0.0);
+							active &= ~(1u << lane);
+						}
+					}
+				}
 			}
 		}
 	}

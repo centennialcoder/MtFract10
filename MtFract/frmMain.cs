@@ -99,18 +99,18 @@ namespace MtFract
 			private MultiRect _benchFullRect;	//the full-set view, to come back to it
 
 			//benchmark phases: both views on the CPU, then on the GPU in float, then on the GPU in double,
-			//then the deep view in Decimal and in Perturbation. GPU phases are skipped if there's no GPU.
+			//then the deep view with scalar and with SIMD perturbation. GPU phases are skipped if there's no GPU.
 			//Each later phase of a view is compared pixel by pixel with that view's first phase.
-			private static readonly (string view, eGpuMode mode, eDataType type)[] _benchPhases =
+			//lanes: perturbation loop to use (MandelPerturb.ForceLanes: 1 scalar, 4 AVX2, 8 AVX-512, 16 AVX-512 2x8,
+			//0 best). The SIMD loops must match the scalar one exactly. Phases this machine can't run are skipped.
+			private static readonly (string view, eGpuMode mode, eDataType type, int lanes)[] _benchPhases =
 			{
-				("full", eGpuMode.Off, eDataType.Double), ("zoom", eGpuMode.Off, eDataType.Double),
-				("full", eGpuMode.Always, eDataType.Double), ("zoom", eGpuMode.Always, eDataType.Double),
-				("full", eGpuMode.AlwaysDouble, eDataType.Double), ("zoom", eGpuMode.AlwaysDouble, eDataType.Double),
-				("deep", eGpuMode.Off, eDataType.Decimal), ("deep", eGpuMode.Off, eDataType.Perturbation),
+				("full", eGpuMode.Off, eDataType.Double, 0), ("zoom", eGpuMode.Off, eDataType.Double, 0),
+				("full", eGpuMode.Always, eDataType.Double, 0), ("zoom", eGpuMode.Always, eDataType.Double, 0),
+				("full", eGpuMode.AlwaysDouble, eDataType.Double, 0), ("zoom", eGpuMode.AlwaysDouble, eDataType.Double, 0),
+				("deep", eGpuMode.Off, eDataType.Perturbation, 1), ("deep", eGpuMode.Off, eDataType.Perturbation, 4),
+				("deep", eGpuMode.Off, eDataType.Perturbation, 8), ("deep", eGpuMode.Off, eDataType.Perturbation, 16),
 			};
-
-			/// <summary>Decimal renders of the deep view take many seconds each, so that phase times fewer of them.</summary>
-			private const int BENCH_DECIMAL_MAX_RUNS = 2;
 
 			//Options > Use GPU menu item
 			private ToolStripMenuItem _useGpuMenuItem;
@@ -125,8 +125,8 @@ namespace MtFract
 
 			//Benchmark view 3 (deep): 1e-20 wide (16:9) on the boundary near the cardioid's neck,
 			//center (-0.7490318468897227795388033808, 0.0601946905131236941126528008).
-			//Iteration counts 1,691 to 3,774 at 4096, none inside the set. Deep enough that double can't
-			//render it, shallow enough that Decimal (28 digits) still can, so the two can be compared.
+			//Iteration counts 1,691 to 3,774 at 4096, none inside the set. Too deep for double.
+			//(Decimal mode, now removed, took 79 s here and got 13% of the pixels wrong; perturbation took 1.1 s.)
 			private static readonly MultiRect BENCH_DEEP_RECT = new MultiRect(
 				-0.7490318468897227795438033808m, 0.0601946905131236941154653008m,
 				0.00000000000000000001m, 0.000000000000000000005625m);
@@ -216,7 +216,7 @@ namespace MtFract
 						_params.NumIter = DEFAULT_ITERATIONS;
 						_params.NextMaxIter = DEFAULT_ITERATIONS;
 
-						//Options > Precision > Perturbation (deep zoom), after Double and Decimal
+						//Options > Precision > Perturbation (deep zoom), after Double
 						_perturbationMenuItem = new ToolStripMenuItem();
 						_perturbationMenuItem.Text = "Perturbation (deep zoom)";
 						_perturbationMenuItem.ToolTipText = "Double for shallow views; perturbation theory for deep ones (down to about 1e-290)";
@@ -711,11 +711,6 @@ namespace MtFract
 					setDataType(eDataType.Double);
 				}
 
-				private void decimalToolStripMenuItem_Click(object sender, EventArgs e)
-				{
-					setDataType(eDataType.Decimal);
-				}
-
 				private void perturbationToolStripMenuItem_Click(object sender, EventArgs e)
 				{
 					setDataType(eDataType.Perturbation);
@@ -1029,7 +1024,6 @@ namespace MtFract
 
 				//set Menu
 				doubleToolStripMenuItem.Checked = (newType == eDataType.Double);
-				decimalToolStripMenuItem.Checked = (newType == eDataType.Decimal);
 				if (_perturbationMenuItem != null)
 					_perturbationMenuItem.Checked = (newType == eDataType.Perturbation);
 
@@ -1320,9 +1314,7 @@ namespace MtFract
 						ms, _plot.LastEngine, _benchRendersDone == 0 ? " (warm-up)" : "");
 					_benchRendersDone++;
 
-					int runsWanted = (_benchPhases[_benchPhase].type == eDataType.Decimal)
-						? Math.Min(Program.BenchRuns, BENCH_DECIMAL_MAX_RUNS) : Program.BenchRuns;
-					if (_benchTimesMs.Count < runsWanted)
+					if (_benchTimesMs.Count < Program.BenchRuns)
 					{
 						//render the same view again
 						_recalcAll = true;
@@ -1335,7 +1327,7 @@ namespace MtFract
 					string diff = "";
 					if (_benchCpuSnapshots.TryGetValue(phase.view, out int[][] firstSnapshot))
 					{
-						//compare with this view's first phase (CPU Double, or Decimal for the deep view)
+						//compare with this view's first phase (CPU Double, or scalar perturbation for the deep view)
 						long diffs = _plot.CountDifferences(firstSnapshot);
 						double total = (double)picFractal.Width * picFractal.Height;
 						diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
@@ -1344,13 +1336,17 @@ namespace MtFract
 					else
 					{
 						_benchCpuSnapshots[phase.view] = _plot.SnapshotIterations();
-						_benchSnapshotEngine[phase.view] = "CPU " + phase.type;
+						_benchSnapshotEngine[phase.view] = "CPU " + phase.type +
+							(phase.type == eDataType.Perturbation ? " " + MandelPerturb.Description : "");
 					}
 					writeBenchResults(phase.view, diff);
 
 					//next phase (skip GPU phases when there's no GPU)
 					do { _benchPhase++; }
-					while (_benchPhase < _benchPhases.Length && _benchPhases[_benchPhase].mode != eGpuMode.Off && !MandelGpu.IsAvailable);
+					while (_benchPhase < _benchPhases.Length &&
+						((_benchPhases[_benchPhase].mode != eGpuMode.Off && !MandelGpu.IsAvailable) ||
+						 (_benchPhases[_benchPhase].lanes >= 8 && MandelPerturb.HardwareLanes < 8) ||
+						 (_benchPhases[_benchPhase].lanes == 4 && MandelPerturb.HardwareLanes < 4)));
 					if (_benchPhase >= _benchPhases.Length)
 					{
 						_benchTimer.Stop();
@@ -1361,6 +1357,7 @@ namespace MtFract
 					var next = _benchPhases[_benchPhase];
 					_plot.GpuMode = next.mode;
 					setDataType(next.type);
+					MandelPerturb.ForceLanes = next.lanes;
 					_benchTimesMs.Clear();
 					_benchRendersDone = 0;
 					if (next.view != phase.view)

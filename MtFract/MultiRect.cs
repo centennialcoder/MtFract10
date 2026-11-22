@@ -272,7 +272,7 @@ namespace MtFract
 			return Math.Max(17, (int)Math.Ceiling(-Math.Log10(s)) + 8);
 		}
 
-		/// <summary>The decimal nearest to b (0 if b is too small for decimal, which only affects the Decimal render mode).</summary>
+		/// <summary>The decimal nearest to b (0 if b is too small for decimal; the decimal copies are only used for shallow views).</summary>
 		public static decimal SafeDecimal(BigFloat b)
 		{
 			try { return b.ToDecimal(); }

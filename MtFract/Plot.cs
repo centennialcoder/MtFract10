@@ -59,7 +59,7 @@ namespace MtFract
 		public enum eDataType
 		{
 			Double = 1,
-			Decimal = 2,
+			//2 was Decimal: removed, perturbation is faster and more accurate at every depth decimal could reach
 			BigInteger = 3,
 			Perturbation = 4,	//double for shallow views, perturbation theory (deep zoom) for deep ones
 		}
@@ -827,14 +827,6 @@ namespace MtFract
 							}
 							break;
 
-						case eDataType.Decimal:
-							Decimal minIncrement = 0.000000000000000000000000001m;
-							if (_complexRect.heightD < 5m * minIncrement)
-							{
-								_complexRect.heightD = 5m * minIncrement;
-							}
-							break;
-
 						case eDataType.Perturbation:
 							if (_complexRect.height < MIN_PIXEL_STEP * PlotRect.Height)
 							{
@@ -843,7 +835,7 @@ namespace MtFract
 							break;
 					}
 
-					//aspect ratio: in decimal, as always (so Double pictures stay bit-for-bit the same),
+					//aspect ratio: with the decimal copies, as always (so Double pictures stay bit-for-bit the same),
 					//except for deep Perturbation views, which are far smaller than decimal can hold
 					if (DataType != eDataType.Perturbation || _complexRect.height >= 1e-15)
 					{
@@ -884,7 +876,6 @@ namespace MtFract
 			private void SetNextComplexCoordinates()
 			{	//Set the complexRect values for the next Mandelbrot calculation
 				double aa = 1d;
-				decimal aaD = 1m;
 				Rectangle oldRect;
 
 				try
@@ -897,7 +888,6 @@ namespace MtFract
 					if (_isAa)
 					{
 						aa = 2d;
-						aaD = 2m;
 						oldRect = new Rectangle(
 							(int)(panRect.x0 * 2), (int)(panRect.y0 * 2), 
 							(int)(panRect.width * 2), (int)(panRect.height * 2));
@@ -929,15 +919,6 @@ namespace MtFract
 								+ panRect.y0 * aa * _complexRect.height / ((double)PlotRect.Height * zoom);
 							_complexRect.width = _complexRect.width / zoom;
 							_complexRect.height = _complexRect.height / zoom;
-							break;
-
-						case eDataType.Decimal:
-							_complexRect.x0D = _complexRect.x0D
-								- panRect.x0D * aaD * _complexRect.widthD / (decimal)PlotRect.Width;
-							_complexRect.y0D = _complexRect.y0D
-								+ panRect.y0D * aaD * _complexRect.heightD / (decimal)PlotRect.Height;
-							_complexRect.widthD = _complexRect.widthD / (decimal)zoom;
-							_complexRect.heightD = _complexRect.heightD / (decimal)zoom;
 							break;
 
 						case eDataType.Perturbation:
@@ -1137,9 +1118,9 @@ namespace MtFract
 					if (!gpuDone)
 					{
 					if (_usePerturbation)
-						_lastEngine = string.Format("CPU perturbation (reference {0:#,0} iter{1}, {2} bits, {3:0} ms)",
+						_lastEngine = string.Format("CPU perturbation {4} (reference {0:#,0} iter{1}, {2} bits, {3:0} ms)",
 							orbit.Length - 1, orbit.ReferenceInSet ? " in set" : " escaped", orbit.PrecisionBits,
-							orbit.ComputeTime.TotalMilliseconds);
+							orbit.ComputeTime.TotalMilliseconds, MandelPerturb.Description);
 					else if (_dataType == eDataType.Double || _dataType == eDataType.Perturbation)
 						_lastEngine = "CPU " + MandelSimd.Description;
 					else
@@ -1335,7 +1316,7 @@ namespace MtFract
 									Console.WriteLine("invalid Pan copy ({0},{1}) to ({2},{3})", 
 										origCol, origRow, curCol, row);
 									//just try double
-									colOut[row] = MandNumber(rVal.valD, _complexRect.y0D - iterStep.yD * row, _numIterations);
+									colOut[row] = MandNumber(rVal.val, _rowY[row], _numIterations);
 								}
 								else
 									colOut[row] = plot[origCol][origRow];
@@ -1351,7 +1332,7 @@ namespace MtFract
 								{
 									Console.WriteLine("invalid ZoomOut copy ({0},{1}) to ({2},{3})", 
 										origCol, origRow, curCol, row);
-									colOut[row] = MandNumber(rVal.valD, _complexRect.y0D - iterStep.yD * row, _numIterations);
+									colOut[row] = MandNumber(rVal.val, _rowY[row], _numIterations);
 								}
 								else
 									colOut[row] = plot[origCol][origRow];
@@ -1368,9 +1349,6 @@ namespace MtFract
 										simdRows[simdCount++] = row;
 										break;
 
-									case eDataType.Decimal:
-										colOut[row] = MandNumber(rVal.valD, _complexRect.y0D - iterStep.yD * row, _numIterations);
-										break;
 								}
 								break;
 						}
@@ -1524,36 +1502,6 @@ namespace MtFract
 					rsq = rnew * rnew;
 					isq = inew * inew;
 
-					cnt++;
-				}
-
-				//smooth coloring - return double d = n - log2(log(abs(Cn)) / log(RenderDepth))
-				return cnt;
-			}
-
-			private int MandNumber(decimal r0, decimal i0, int RenderDepth)
-			{	//tests Complex number C to determine if it is in Mandelbrot set
-				//limit n-> inf  Cn = Cn-1 ^ 2 + C0
-				// if |Cn| >= 2, return n
-				//otherwise return RenderDepth
-
-				int cnt = 1;
-				decimal rnew, inew, rlast;
-
-				rnew = r0;
-				inew = i0;
-
-				while ((cnt < RenderDepth) &&
-					((rnew * rnew + inew * inew) < 4.0m))
-				{
-					//Cn+1 = Cn^2 + Cn
-					//		= [x(n) + i y(n)]^2 + x(0) + iy(0)
-					//		= x(n)^2 - y(n)^2 + 2i * x(n) * y(0) + x(n) + iy(0)
-					//		= x(n)^2 - y(n)^2 + x(0)
-					//										 + i [2x(n)y(n) + y(0)]
-					rlast = rnew;
-					rnew = rlast * rlast - inew * inew + r0;
-					inew = 2 * rlast * inew + i0;
 					cnt++;
 				}
 
