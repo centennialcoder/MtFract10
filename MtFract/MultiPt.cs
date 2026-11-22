@@ -18,6 +18,8 @@
 //OTHER DEALINGS IN THE SOFTWARE. 
 
 
+using System;
+
 namespace MtFract
 {
 	public class MultiPt
@@ -30,6 +32,8 @@ namespace MtFract
 		private double _y;
 		private decimal _xD;
 		private decimal _yD;
+		private BigFloat _xB;		//arbitrary precision (deep zoom)
+		private BigFloat _yB;
 
 		//properties
 		public double x
@@ -38,6 +42,7 @@ namespace MtFract
 			set { 
 				_x = value; 
 				_xD = (decimal)_x;
+				_xB = BigFloat.FromDouble(value);
 			}
 		}
 		public decimal xD
@@ -46,6 +51,7 @@ namespace MtFract
 			set { 
 				_xD = value; 
 				_x = (double)_xD;
+				_xB = BigFloat.FromDecimal(value);
 			}
 		}
 
@@ -55,6 +61,7 @@ namespace MtFract
 			set { 
 				_y = value;
  				_yD = (decimal)_y;
+				_yB = BigFloat.FromDouble(value);
 			}
 		}
 		public decimal yD
@@ -63,6 +70,25 @@ namespace MtFract
 			set { 
 				_yD = value; 
 				_y = (double)_yD;
+				_yB = BigFloat.FromDecimal(value);
+			}
+		}
+		public BigFloat xB
+		{
+			get { return _xB; }
+			set {
+				_xB = value;
+				_x = value.ToDouble();
+				_xD = MultiRect.SafeDecimal(value);
+			}
+		}
+		public BigFloat yB
+		{
+			get { return _yB; }
+			set {
+				_yB = value;
+				_y = value.ToDouble();
+				_yD = MultiRect.SafeDecimal(value);
 			}
 		}
 
@@ -85,13 +111,23 @@ namespace MtFract
 			//zero for both params
 		}
 
+		public MultiPt(BigFloat x, BigFloat y)
+		{
+			xB = x;
+			yB = y;
+		}
+
 
 		//methods
 		public override string ToString()
 		{
-			string sOut = "";
-			sOut = string.Format("({0:#,0.0000000000000000000000000;-#,0.0000000000000000000000000},{1:#,0.0000000000000000000000000;-#,0.0000000000000000000000000})", x, y);
-			return sOut;
+			//shows every digit the point holds (deep zoom points have many)
+			return ToString(Math.Max(_xB.SignificantDigits, _yB.SignificantDigits));
+		}
+
+		public string ToString(int digits)
+		{
+			return string.Format("({0}, {1})", _xB.ToString(digits), _yB.ToString(digits));
 		}
 
 	}

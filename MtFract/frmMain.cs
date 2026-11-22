@@ -108,6 +108,9 @@ namespace MtFract
 			//Options > Use GPU menu item
 			private ToolStripMenuItem _useGpuMenuItem;
 
+			//Options > Precision > Perturbation (deep zoom) menu item
+			private ToolStripMenuItem _perturbationMenuItem;
+
 			//Benchmark view 2: zoomed-in area near the main cardioid's neck (center -0.74993072836, 0.05946278310),
 			//same real-axis width as Mark's 3840x2016 view, height set for the 1920x1080 benchmark picture
 			private static readonly MultiRect BENCH_ZOOM_RECT = new MultiRect(
@@ -197,7 +200,17 @@ namespace MtFract
 						cboDepth.SelectedIndex = cboDepth.Items.IndexOf(DEFAULT_ITERATIONS.ToString("#,0"));
 						_params.NumIter = DEFAULT_ITERATIONS;
 						_params.NextMaxIter = DEFAULT_ITERATIONS;
-						setDataType(eDataType.Double);
+
+						//Options > Precision > Perturbation (deep zoom), after Double and Decimal
+						_perturbationMenuItem = new ToolStripMenuItem();
+						_perturbationMenuItem.Text = "Perturbation (deep zoom)";
+						_perturbationMenuItem.ToolTipText = "Double for shallow views; perturbation theory for deep ones (down to about 1e-290)";
+						_perturbationMenuItem.Click += perturbationToolStripMenuItem_Click;
+						precisionToolStripMenuItem.DropDownItems.Add(_perturbationMenuItem);
+
+						//deep zoom by default (shallow views still render with the double code);
+						//the benchmark keeps plain Double so its results stay comparable
+						setDataType((Program.BenchRuns > 0) ? eDataType.Double : eDataType.Perturbation);
 
 						//Plot initial Mandelbrot
 						//Options > Use GPU: off by default (float is only accurate for shallow views, see Plot.GPU_MIN_RELATIVE_STEP)
@@ -688,6 +701,11 @@ namespace MtFract
 					setDataType(eDataType.Decimal);
 				}
 
+				private void perturbationToolStripMenuItem_Click(object sender, EventArgs e)
+				{
+					setDataType(eDataType.Perturbation);
+				}
+
 				#endregion //Options Menu
 
 			#endregion
@@ -997,6 +1015,8 @@ namespace MtFract
 				//set Menu
 				doubleToolStripMenuItem.Checked = (newType == eDataType.Double);
 				decimalToolStripMenuItem.Checked = (newType == eDataType.Decimal);
+				if (_perturbationMenuItem != null)
+					_perturbationMenuItem.Checked = (newType == eDataType.Perturbation);
 
 				//set Plot DataType
 				if (_plot != null)
@@ -1109,14 +1129,16 @@ namespace MtFract
 						sbOutput.AppendLine(this.Height.ToString());
 						MultiPt topLeft = new MultiPt(0.0, 0.0);
 						MultiPt bottomRight = new MultiPt((double)_plot.PlotRect.Width, (double)_plot.PlotRect.Height);
+						//coordinates with as many digits as the view needs (at least 28, like the old decimal format)
+						int digits = Math.Max(28, MultiRect.DigitsFor(_plot.ComplexRect.width));
 						//left = x
-						sbOutput.AppendLine(_plot.ComplexPt(topLeft).xD.ToString(FLOAT_FORMAT));
+						sbOutput.AppendLine(_plot.ComplexPt(topLeft).xB.ToString(digits));
 						//top = y
-						sbOutput.AppendLine(_plot.ComplexPt(topLeft).yD.ToString(FLOAT_FORMAT));
+						sbOutput.AppendLine(_plot.ComplexPt(topLeft).yB.ToString(digits));
 						//right
-						sbOutput.AppendLine(_plot.ComplexPt(bottomRight).xD.ToString(FLOAT_FORMAT));
+						sbOutput.AppendLine(_plot.ComplexPt(bottomRight).xB.ToString(digits));
 						//bottom
-						sbOutput.AppendLine(_plot.ComplexPt(bottomRight).yD.ToString(FLOAT_FORMAT));
+						sbOutput.AppendLine(_plot.ComplexPt(bottomRight).yB.ToString(digits));
 						
 						//Series Data
 						sbOutput.AppendLine(_series.SavePath);
@@ -1124,8 +1146,8 @@ namespace MtFract
 						sbOutput.AppendLine(_series.Extension);
 						sbOutput.AppendLine(_series.NextSaveNum.ToString());
 						sbOutput.AppendLine(_series.ZoomVal.ToString());
-						sbOutput.AppendLine(_series.ZoomCenter.xD.ToString());
-						sbOutput.AppendLine(_series.ZoomCenter.yD.ToString());
+						sbOutput.AppendLine(_series.ZoomCenter.xB.ToString(digits));
+						sbOutput.AppendLine(_series.ZoomCenter.yB.ToString(digits));
 
 						//write data 
 						sFilename = saveDialog1.FileName;
@@ -1144,7 +1166,7 @@ namespace MtFract
 				//loads size and fractal dimensions from previous save file
 				OpenFileDialog openDialog;
 				int wd, ht;
-				Decimal top, left, bottom, right;
+				BigFloat top, left, bottom, right;
 				string sLine;
 
 				try
@@ -1169,42 +1191,52 @@ namespace MtFract
 							int.TryParse(sLine, out ht);
 							if (ht <= 0) return;
 
-							//get style to read -0.000000000000000000000000000e000
-							System.Globalization.NumberStyles style = System.Globalization.NumberStyles.Number |
-								System.Globalization.NumberStyles.AllowExponent;
-							System.Globalization.CultureInfo culture = System.Globalization.CultureInfo.CurrentCulture;
+							//coordinates: any number of digits; the old -0.000000000000000000000000000e000 format still reads
 
 							//left
 							sLine = sr.ReadLine();
 							if (sLine == null) return;
-							Decimal.TryParse(sLine, style, culture, out left);
+							if (!BigFloat.TryParseCulture(sLine, out left)) return;
 
 							//top
 							sLine = sr.ReadLine();
 							if (sLine == null) return;
-							Decimal.TryParse(sLine, style, culture, out top);
+							if (!BigFloat.TryParseCulture(sLine, out top)) return;
 
 							//right
 							sLine = sr.ReadLine();
 							if (sLine == null) return;
-							Decimal.TryParse(sLine, style, culture, out right);
+							if (!BigFloat.TryParseCulture(sLine, out right)) return;
 
 							//bottom
 							sLine = sr.ReadLine();
 							if (sLine == null) return;
-							Decimal.TryParse(sLine, style, culture, out bottom);
+							if (!BigFloat.TryParseCulture(sLine, out bottom)) return;
 
 							//Set frmMain dimensions
 							Log.Info(string.Format("Setting frmMain to ({0},{1})", wd, ht));
 							this.Size = new Size(wd, ht);
 							_plot.ResetPlotSize(picFractal.Width, picFractal.Height);
 
-							//Set bounds of plot
-							Decimal width = right - left;
-							Decimal height = top - bottom;
+							//Set bounds of plot (corner in arbitrary precision, size in double)
+							double width = (right - left).ToDouble();
+							double height = (top - bottom).ToDouble();
 							Log.Info(string.Format("Setting Complex Boundary to TopLeft = ({0},{1}), Size({2},{3})",
-								top, left, width, height));
-							MultiRect newBoundary = new MultiRect(left, top, width, height);
+								left, top, width, height));
+							MultiRect newBoundary = new MultiRect();
+							newBoundary.x0B = left;
+							newBoundary.y0B = top;
+							newBoundary.width = width;
+							newBoundary.height = height;
+
+							//a view deeper than double or decimal can show needs perturbation
+							double size = Math.Max(Math.Abs(left.ToDouble()), Math.Abs(top.ToDouble()));
+							if (_plot.DataType != eDataType.Perturbation &&
+								Math.Abs(width) < 1e-13 * size)
+							{
+								Log.Info("Deep view: switching to Perturbation");
+								setDataType(eDataType.Perturbation);
+							}
 							_plot.ResetPlotBoundary(newBoundary);
 
 							//Series Data
@@ -1240,16 +1272,14 @@ namespace MtFract
 							//ZoomCenter.xD
 							sLine = sr.ReadLine();
 							if (sLine == null) return;
-							decimal x;
-							Decimal.TryParse(sLine, style, culture, out x);
-							_series.ZoomCenter.xD = x;
+							if (BigFloat.TryParseCulture(sLine, out BigFloat x))
+								_series.ZoomCenter.xB = x;
 
 							//ZoomCenter.yD
 							sLine = sr.ReadLine();
 							if (sLine == null) return;
-							decimal y;
-							Decimal.TryParse(sLine, style, culture, out y);
-							_series.ZoomCenter.yD = y;
+							if (BigFloat.TryParseCulture(sLine, out BigFloat y))
+								_series.ZoomCenter.yB = y;
 
 						}
 					}

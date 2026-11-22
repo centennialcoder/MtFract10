@@ -31,6 +31,7 @@ namespace MtFract
 		decimal _x0D, _y0D;
 		double _width, _height;
 		decimal _widthD, _heightD;
+		BigFloat _x0B, _y0B;		//top left in arbitrary precision (deep zoom); width/height stay double
 
 		#region //Properties
 		
@@ -41,6 +42,7 @@ namespace MtFract
 			{
 				_x0 = value;
 				_x0D = (decimal)value;
+				_x0B = BigFloat.FromDouble(value);
 			}
 		}
 
@@ -51,6 +53,7 @@ namespace MtFract
 			{
 				_y0 = value;
 				_y0D = (decimal)value;
+				_y0B = BigFloat.FromDouble(value);
 			}
 		}
 
@@ -61,6 +64,7 @@ namespace MtFract
 			{
 				_x0D = value;
 				_x0 = (double)value;
+				_x0B = BigFloat.FromDecimal(value);
 			}
 		}
 
@@ -71,6 +75,31 @@ namespace MtFract
 			{
 				_y0D = value;
 				_y0 = (double)value;
+				_y0B = BigFloat.FromDecimal(value);
+			}
+		}
+
+		/// <summary>Left edge in arbitrary precision (setting it also sets x0 and x0D, as near as they can hold).</summary>
+		public BigFloat x0B
+		{
+			get { return _x0B; }
+			set
+			{
+				_x0B = value;
+				_x0 = value.ToDouble();
+				_x0D = SafeDecimal(value);
+			}
+		}
+
+		/// <summary>Top edge in arbitrary precision (setting it also sets y0 and y0D, as near as they can hold).</summary>
+		public BigFloat y0B
+		{
+			get { return _y0B; }
+			set
+			{
+				_y0B = value;
+				_y0 = value.ToDouble();
+				_y0D = SafeDecimal(value);
 			}
 		}
 
@@ -131,6 +160,18 @@ namespace MtFract
 			get { return new DecPt(_x0D, _y0D); }
 		}
 
+		/// <summary>Right edge in arbitrary precision.</summary>
+		public BigFloat x1B
+		{
+			get { return _x0B + BigFloat.FromDouble(_width); }
+		}
+
+		/// <summary>Bottom edge in arbitrary precision.</summary>
+		public BigFloat y1B
+		{
+			get { return _y0B - BigFloat.FromDouble(_height); }
+		}
+
 		public DecPt bottomRightD
 		{
 			get {
@@ -186,10 +227,16 @@ namespace MtFract
 			//deep copy of newRect into this
 			try
 			{
-				this.x0D = newRect.x0D;
-				this.y0D = newRect.y0D;
-				this.widthD = newRect.widthD;
-				this.heightD = newRect.heightD;
+				this._x0 = newRect._x0;
+				this._y0 = newRect._y0;
+				this._x0D = newRect._x0D;
+				this._y0D = newRect._y0D;
+				this._x0B = newRect._x0B;
+				this._y0B = newRect._y0B;
+				this._width = newRect._width;
+				this._height = newRect._height;
+				this._widthD = newRect._widthD;
+				this._heightD = newRect._heightD;
 			}
 			catch (Exception ex) { cErrlog.Log(ex); }
 		}
@@ -202,15 +249,34 @@ namespace MtFract
 		{
 			_x0 = _x0 + pt.X;
 			_x0D = _x0D + pt.X;
+			_x0B = _x0B + BigFloat.FromDouble(pt.X);
 			_y0 = _y0 + pt.Y;
 			_y0D = _y0D + pt.Y;
+			_y0B = _y0B + BigFloat.FromDouble(pt.Y);
 		}
 
 		public override string ToString()
 		{
+			//enough digits to tell neighboring pixels apart, however deep the view is
+			int digits = DigitsFor(_width);
 			string sOut = string.Format("({0},{1}) - ({2},{3})",
-                x0D, y0D, bottomRightD.x, bottomRightD.y);
+				_x0B.ToString(digits), _y0B.ToString(digits), x1B.ToString(digits), y1B.ToString(digits));
 			return sOut;
+		}
+
+		/// <summary>Significant digits needed to show a coordinate when the view is this wide (about 1/1000 of a pixel).</summary>
+		public static int DigitsFor(double viewSize)
+		{
+			double s = Math.Abs(viewSize);
+			if (s == 0 || double.IsNaN(s) || double.IsInfinity(s)) return 17;
+			return Math.Max(17, (int)Math.Ceiling(-Math.Log10(s)) + 8);
+		}
+
+		/// <summary>The decimal nearest to b (0 if b is too small for decimal, which only affects the Decimal render mode).</summary>
+		public static decimal SafeDecimal(BigFloat b)
+		{
+			try { return b.ToDecimal(); }
+			catch (OverflowException) { return b.Sign < 0 ? decimal.MinValue : decimal.MaxValue; }
 		}
 
 		#endregion //Methods

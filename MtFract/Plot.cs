@@ -61,6 +61,7 @@ namespace MtFract
 			Double = 1,
 			Decimal = 2,
 			BigInteger = 3,
+			Perturbation = 4,	//double for shallow views, perturbation theory (deep zoom) for deep ones
 		}
 
 
@@ -132,6 +133,19 @@ namespace MtFract
 			/// </summary>
 			public const double GPU_MIN_RELATIVE_STEP = 1e-3;
 			private Coloring _colorLookup;				//coloring scheme
+
+			//Perturbation (deep zoom)
+			/// <summary>
+			/// In Perturbation mode, views whose pixel spacing is smaller than this fraction of the coordinates
+			/// are rendered by perturbation; shallower views use the (faster, SIMD) double code.
+			/// Double has about 16 digits, so by 1e-13 a pixel is only a few hundred double steps wide.
+			/// </summary>
+			public const double PERTURB_RELATIVE_STEP = 1e-13;
+			/// <summary>Smallest pixel spacing: the per-pixel differences are doubles, which run out near 1e-308.</summary>
+			public const double MIN_PIXEL_STEP = 1e-290;
+			private ReferenceOrbit _refOrbit;			//reference orbit of the last perturbation render (reused if the view didn't move)
+			private bool _usePerturbation;			//this render uses perturbation
+			private double _pixStepX, _pixStepY;		//distance between pixels in double (iterStep comes from decimal, 0 when deep)
 
 			//flags and status
 			private eRenderStatus _renderStatus;		//status of current calculation
@@ -394,15 +408,15 @@ namespace MtFract
 			public MultiPt ComplexPt(MultiPt indexPt)
 			{
 				//converts Plot Index Pt to point on complex plane
-				decimal rStep, iStep;
+				//(in arbitrary precision: the offset from the corner is a double, the corner can have any number of digits)
 				MultiPt ptOut = new MultiPt();
 
 				try
 				{
-					rStep = _complexRect.widthD / _plotRect.Width;
-					iStep = _complexRect.heightD/ _plotRect.Height;
-					ptOut.xD = _complexRect.x0D + rStep * indexPt.xD;
-					ptOut.yD = _complexRect.y0D - iStep * indexPt.yD;
+					double rStep = _complexRect.width / _plotRect.Width;
+					double iStep = _complexRect.height / _plotRect.Height;
+					ptOut.xB = _complexRect.x0B + BigFloat.FromDouble(rStep * indexPt.x);
+					ptOut.yB = _complexRect.y0B - BigFloat.FromDouble(iStep * indexPt.y);
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 				return ptOut;
@@ -411,16 +425,16 @@ namespace MtFract
 			public MultiPt IndexPt(MultiPt complexPt)
 			{
 				//converts Complex Plane point to (x,y) index point of plot
-				decimal rStep, iStep;
 				MultiPt ptOut = new MultiPt();
 
 				try
 				{
-					rStep = _complexRect.widthD / _plotRect.Width;
-					iStep = _complexRect.heightD / _plotRect.Height;
+					double rStep = _complexRect.width / _plotRect.Width;
+					double iStep = _complexRect.height / _plotRect.Height;
 
-					ptOut.xD = (complexPt.xD - _complexRect.x0D) / rStep;
-					ptOut.yD = (_complexRect.y0D - complexPt.yD) / iStep; //flip this because y0 is high value
+					//differences in arbitrary precision, then to double (they are a few pixels' worth)
+					ptOut.x = (complexPt.xB - _complexRect.x0B).ToDouble() / rStep;
+					ptOut.y = (_complexRect.y0B - complexPt.yB).ToDouble() / iStep; //flip this because y0 is high value
 				 }
 				catch (Exception ex) { cErrlog.Log(ex); }
 				return ptOut;
@@ -524,7 +538,9 @@ namespace MtFract
 
 			private bool UseGpuForThisRender()
 			{
-				if (_gpuMode == eGpuMode.Off || _dataType != eDataType.Double || !MandelGpu.IsAvailable)
+				if (_gpuMode == eGpuMode.Off || !MandelGpu.IsAvailable || _usePerturbation)
+					return false;
+				if (_dataType != eDataType.Double && _dataType != eDataType.Perturbation)
 					return false;
 				if (_gpuMode == eGpuMode.Always || _gpuMode == eGpuMode.AlwaysDouble)
 					return true;
@@ -818,13 +834,30 @@ namespace MtFract
 								_complexRect.heightD = 5m * minIncrement;
 							}
 							break;
+
+						case eDataType.Perturbation:
+							if (_complexRect.height < MIN_PIXEL_STEP * PlotRect.Height)
+							{
+								_complexRect.height = MIN_PIXEL_STEP * PlotRect.Height;
+							}
+							break;
 					}
 
 					//aspect ratio
-					if (_complexRect.widthD < _complexRect.heightD * PlotRect.Width / PlotRect.Height)
-					{ _complexRect.widthD = _complexRect.heightD * PlotRect.Width / PlotRect.Height; }
-					if (_complexRect.heightD < _complexRect.widthD * PlotRect.Height / PlotRect.Width)
-					{ _complexRect.heightD = _complexRect.widthD * PlotRect.Height / PlotRect.Width; }
+					if (DataType == eDataType.Decimal)
+					{
+						if (_complexRect.widthD < _complexRect.heightD * PlotRect.Width / PlotRect.Height)
+						{ _complexRect.widthD = _complexRect.heightD * PlotRect.Width / PlotRect.Height; }
+						if (_complexRect.heightD < _complexRect.widthD * PlotRect.Height / PlotRect.Width)
+						{ _complexRect.heightD = _complexRect.widthD * PlotRect.Height / PlotRect.Width; }
+					}
+					else
+					{	//double: deep views are far smaller than decimal can hold
+						if (_complexRect.width < _complexRect.height * PlotRect.Width / PlotRect.Height)
+						{ _complexRect.width = _complexRect.height * PlotRect.Width / PlotRect.Height; }
+						if (_complexRect.height < _complexRect.width * PlotRect.Height / PlotRect.Width)
+						{ _complexRect.height = _complexRect.width * PlotRect.Height / PlotRect.Width; }
+					}
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}
@@ -905,6 +938,22 @@ namespace MtFract
 							_complexRect.widthD = _complexRect.widthD / (decimal)zoom;
 							_complexRect.heightD = _complexRect.heightD / (decimal)zoom;
 							break;
+
+						case eDataType.Perturbation:
+						{
+							//same as Double, but the corner is kept in arbitrary precision
+							double dx = -panRect.x0 * aa * _complexRect.width / ((double)PlotRect.Width * zoom);
+							double dy = panRect.y0 * aa * _complexRect.height / ((double)PlotRect.Height * zoom);
+							double newWidth = _complexRect.width / zoom;
+							double newHeight = _complexRect.height / zoom;
+							//keep bits down to 2^-64 of a pixel and no further (otherwise each pan adds more bits)
+							int quantum = (int)Math.Floor(Math.Log2(newWidth / PlotRect.Width)) - 64;
+							_complexRect.x0B = (_complexRect.x0B + BigFloat.FromDouble(dx)).RoundToQuantum(quantum);
+							_complexRect.y0B = (_complexRect.y0B + BigFloat.FromDouble(dy)).RoundToQuantum(quantum);
+							_complexRect.width = newWidth;
+							_complexRect.height = newHeight;
+							break;
+						}
 
 						case eDataType.BigInteger:
 							//not implemented yet
@@ -1000,6 +1049,10 @@ namespace MtFract
 					if (iterStep.yD == 0M)
 						iterStep.yD = MININCR;
 
+					//double steps straight from the double width/height: deep views are far smaller than decimal can hold
+					_pixStepX = _complexRect.width / (double)PlotRect.Width;
+					_pixStepY = _complexRect.height / (double)PlotRect.Height;
+
 				}
 				catch (ArithmeticException ex) { cErrlog.Log(ex); }
 				catch (Exception ex) { cErrlog.Log(ex); }
@@ -1028,6 +1081,27 @@ namespace MtFract
 					{
 						startCol = continueCol;
 					}
+
+					//Perturbation: deep views need the reference orbit first
+					_usePerturbation = (_dataType == eDataType.Perturbation) && IsDeepView();
+					int refCol = PlotRect.Width / 2;
+					int refRow = PlotRect.Height / 2;
+					ReferenceOrbit orbit = null;
+					if (_usePerturbation)
+					{
+						orbit = PrepareReferenceOrbit(refCol, refRow);
+						if (orbit == null)
+						{
+							//paused or stopped while computing the reference: nothing rendered yet
+							_lastRenderTime = _renderWatch.Elapsed + RenderTimePartial;
+							RenderTimePartial = _lastRenderTime;
+							continueCol = startCol;
+							Log.Info("Reference orbit cancelled");
+							return;
+						}
+					}
+					double pertStepX = _pixStepX;
+					double pertStepY = _pixStepY;
 
 					//GPU: render the whole picture at once (falls back to the CPU below if it can't)
 					bool gpuDone = false;
@@ -1061,7 +1135,14 @@ namespace MtFract
 					ParallelLoopResult result = default;
 					if (!gpuDone)
 					{
-					_lastEngine = (_dataType == eDataType.Double) ? "CPU " + MandelSimd.Description : "CPU " + _dataType;
+					if (_usePerturbation)
+						_lastEngine = string.Format("CPU perturbation (reference {0:#,0} iter{1}, {2} bits, {3:0} ms)",
+							orbit.Length - 1, orbit.ReferenceInSet ? " in set" : " escaped", orbit.PrecisionBits,
+							orbit.ComputeTime.TotalMilliseconds);
+					else if (_dataType == eDataType.Double || _dataType == eDataType.Perturbation)
+						_lastEngine = "CPU " + MandelSimd.Description;
+					else
+						_lastEngine = "CPU " + _dataType;
 					Console.WriteLine(string.Format("Starting CalcMandelColumns from {0} to {1}", startCol, PlotRect.Width - 1));
 					result =
 						Parallel.For(startCol, PlotRect.Width, (col, ColState) =>
@@ -1069,8 +1150,17 @@ namespace MtFract
 					//for (col = startCol; col < PlotRect.Width; col++)			//for each column in plot
 					{
 						//Calc for each point in column
-						MultiFloat colVal = new MultiFloat(_complexRect.x0D + iterStep.xD * col);
-						nextPlot[col] = CalcSingleColumn(col, colVal);
+						if (orbit != null)
+						{
+							int[] column = new int[height];
+							MandelPerturb.ComputeColumn(orbit, col, refCol, refRow, pertStepX, pertStepY, column, _numIterations);
+							nextPlot[col] = column;
+						}
+						else
+						{
+							MultiFloat colVal = new MultiFloat(_complexRect.x0D + iterStep.xD * col);
+							nextPlot[col] = CalcSingleColumn(col, colVal);
+						}
 
 						//set pixels for this col in bmpPlot
 						SetColPixelsInBmp(col, nextPlot[col]);
@@ -1141,6 +1231,49 @@ namespace MtFract
 					
 				}
 				catch (Exception ex) { cErrlog.Log(ex);}
+			}
+
+			/// <summary>
+			/// True if the pixels are too close together for double coordinates (see PERTURB_RELATIVE_STEP).
+			/// </summary>
+			private bool IsDeepView()
+			{
+				double step = Math.Min(Math.Abs(_pixStepX), Math.Abs(_pixStepY));
+				double size = Math.Max(
+					Math.Max(Math.Abs(_complexRect.x0), Math.Abs(_complexRect.x0 + _complexRect.width)),
+					Math.Max(Math.Abs(_complexRect.y0), Math.Abs(_complexRect.y0 - _complexRect.height)));
+				return step < PERTURB_RELATIVE_STEP * size;
+			}
+
+			/// <summary>
+			/// Reference orbit for the pixel (refCol, refRow), reusing the last one if it is the same point.
+			/// Returns null if the render was paused or stopped while computing it.
+			/// </summary>
+			private ReferenceOrbit PrepareReferenceOrbit(int refCol, int refRow)
+			{
+				BigFloat cr = _complexRect.x0B + BigFloat.FromDouble(_pixStepX * refCol);
+				BigFloat ci = _complexRect.y0B - BigFloat.FromDouble(_pixStepY * refRow);
+				int bits = ReferenceOrbit.BitsForStep(Math.Min(Math.Abs(_pixStepX), Math.Abs(_pixStepY)));
+
+				ReferenceOrbit last = _refOrbit;
+				if (last != null && last.Matches(cr, ci, bits, _numIterations))
+				{
+					Log.Info("Reusing reference orbit ({0:#,0} iterations)", last.Length - 1);
+					return last;
+				}
+
+				_refOrbit = null;		//let the old one's memory go before allocating the new one
+				Log.Info("Computing reference orbit: {0} bits, up to {1:#,0} iterations, at {2}", bits, _numIterations,
+					new MultiPt(cr, ci).ToString(MultiRect.DigitsFor(_complexRect.width)));
+				ReferenceOrbit orbit = ReferenceOrbit.Compute(cr, ci, bits, _numIterations,
+					() => RenderStatus != eRenderStatus.Render_InProgress);
+				if (orbit != null)
+				{
+					Log.Info("Reference orbit: {0:#,0} iterations ({1}) in {2:0} ms", orbit.Length - 1,
+						orbit.ReferenceInSet ? "in the set" : "escaped", orbit.ComputeTime.TotalMilliseconds);
+					_refOrbit = orbit;
+				}
+				return orbit;
 			}
 
 			[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1228,6 +1361,7 @@ namespace MtFract
 								switch (_dataType)
 								{
 									case eDataType.Double:
+									case eDataType.Perturbation:	//shallow view: plain double is exact enough
 										//calculated after the loop, several rows at a time (MandelSimd)
 										simdRows ??= ArrayPool<int>.Shared.Rent(colOut.Length);
 										simdRows[simdCount++] = row;

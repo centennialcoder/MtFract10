@@ -27,6 +27,8 @@ namespace MtFract
 		public const int SERIES_PAN_ROW =12;
 		public const int ZOOMVAL_ROW = 13;
 		public const int PAN_ROW = 14;
+		public const int ENGINE_ROW = 15;
+		private const int NUM_ROWS = 16;
 
 		Params _params;
 		frmMain _frmMain;
@@ -87,7 +89,7 @@ namespace MtFract
 				try
 				{
 					//add rows
-					while (grdStats.RowCount < 15)
+					while (grdStats.RowCount < NUM_ROWS)
 					{
 						grdStats.Rows.Add();
 					}
@@ -106,6 +108,7 @@ namespace MtFract
 					grdStats[0, SERIES_PAN_ROW].Value = "Series Pan Pixels";
 					grdStats[0, ZOOMVAL_ROW].Value = "Zoom";
 					grdStats[0, PAN_ROW].Value = "Pan Offset";
+					grdStats[0, ENGINE_ROW].Value = "Rendered by";
 
 					grdStats[1, NAME_ROW].Value = _frmMain.Series.NextSaveFileShort;
 					grdStats[1, WINDOW_SIZE_ROW].Value = string.Format("{0}, {1}", _params.WindowSize.Width, _params.WindowSize.Height);
@@ -113,15 +116,19 @@ namespace MtFract
 					{
 						grdStats[1, PIXELS_ROW].Value = _frmMain.Plot.NumPixelString;
 						grdStats[1, RENDERTIME_ROW].Value = _frmMain.Plot.RenderTimeString;
-						grdStats[1, REAL_ROW].Value = RangeDisplay(_frmMain.Plot.ComplexRect.x0D, _frmMain.Plot.ComplexRect.bottomRightD.x);
-						grdStats[1, IMAGINARY_ROW].Value = RangeDisplay(_frmMain.Plot.ComplexRect.y0D, _frmMain.Plot.ComplexRect.bottomRightD.y);
-						grdStats[1, WIDTH_ROW].Value = NumDisplay(_frmMain.Plot.ComplexRect.widthD);
-						grdStats[1, HEIGHT_ROW].Value = NumDisplay(_frmMain.Plot.ComplexRect.heightD);
+						MultiRect rect = _frmMain.Plot.ComplexRect;
+						int digits = Math.Max(26, MultiRect.DigitsFor(rect.width));
+						grdStats[1, REAL_ROW].Value = RangeDisplay(rect.x0B, rect.x1B, digits);
+						grdStats[1, IMAGINARY_ROW].Value = RangeDisplay(rect.y0B, rect.y1B, digits);
+						grdStats[1, WIDTH_ROW].Value = NumDisplay(BigFloat.FromDouble(rect.width), 17);
+						grdStats[1, HEIGHT_ROW].Value = NumDisplay(BigFloat.FromDouble(rect.height), 17);
+						grdStats[1, ENGINE_ROW].Value = _frmMain.Plot.LastEngine;
 					}
 					grdStats[1, MOUSEPT_ROW].Value = _params.MousePt.ToString();
 					grdStats[1, COMPLEXPT_ROW].Value = _params.ComplexPt.ToString();
-					grdStats[1, SERIES_CENTER_X_ROW].Value = NumDisplay(_frmMain.Series.ZoomCenter.xD);
-					grdStats[1, SERIES_CENTER_Y_ROW].Value = NumDisplay(_frmMain.Series.ZoomCenter.yD);
+					MultiPt center = _frmMain.Series.ZoomCenter;
+					grdStats[1, SERIES_CENTER_X_ROW].Value = NumDisplay(center.xB, Math.Max(26, center.xB.SignificantDigits));
+					grdStats[1, SERIES_CENTER_Y_ROW].Value = NumDisplay(center.yB, Math.Max(26, center.yB.SignificantDigits));
 					grdStats[1, SERIES_PAN_ROW].Value = _frmMain.Series.PanPix;
 					grdStats[1, ZOOMVAL_ROW].Value = string.Format("{0:0.00}",_frmMain.Series.ZoomVal);
 					grdStats[1, PAN_ROW].Value = _frmMain.Series.PanPix;
@@ -156,6 +163,43 @@ namespace MtFract
 			public string RangeDisplay(decimal from, decimal to)
 			{
 				return string.Format("{0} to {1}", NumDisplay(from), NumDisplay(to));
+			}
+
+			/// <summary>
+			/// Any-precision number with its digits in groups of 5, e.g. "-7.4364 38870 37158 ... e-001"
+			/// </summary>
+			public string NumDisplay(BigFloat num, int digits)
+			{
+				try
+				{
+					string s = num.ToString(digits);		//e.g. "-7.43643887037158704752e-001"
+					int ePos = s.IndexOf('e');
+					string mantissa = s.Substring(0, ePos);
+					int point = mantissa.IndexOf('.');
+					if (point < 0) return s;
+					StringBuilder sb = new StringBuilder(s.Length + s.Length / 5 + 2);
+					//sign, first digit, point and the next 4 digits, like the decimal display
+					int firstGroupEnd = Math.Min(mantissa.Length, point + 5);
+					sb.Append(mantissa, 0, firstGroupEnd);
+					for (int i = firstGroupEnd; i < mantissa.Length; i += 5)
+					{
+						sb.Append(' ');
+						sb.Append(mantissa, i, Math.Min(5, mantissa.Length - i));
+					}
+					sb.Append(' ');
+					sb.Append(s, ePos, s.Length - ePos);
+					return sb.ToString();
+				}
+				catch (Exception ex)
+				{
+					cErrlog.Log(ex);
+					return num.ToString();
+				}
+			}
+
+			public string RangeDisplay(BigFloat from, BigFloat to, int digits)
+			{
+				return string.Format("{0} to {1}", NumDisplay(from, digits), NumDisplay(to, digits));
 			}
 
 		#endregion //Methods

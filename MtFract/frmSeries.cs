@@ -163,14 +163,15 @@ namespace MtFract
 					}
 
 					//Center
-					decimal decTest;
-					if (decimal.TryParse(txtReal.Text, out decTest))
+					//any number of digits (deep zoom centers need more than decimal's 28)
+					BigFloat bigTest;
+					if (BigFloat.TryParseCulture(txtReal.Text, out bigTest))
 					{
-						m_data.ZoomCenter.xD = decTest;
+						m_data.ZoomCenter.xB = bigTest;
 					}
-					if (decimal.TryParse(txtImaginary.Text, out decTest))
+					if (BigFloat.TryParseCulture(txtImaginary.Text, out bigTest))
 					{
-						m_data.ZoomCenter.yD = decTest;
+						m_data.ZoomCenter.yB = bigTest;
 					}
 
 					//Save Files
@@ -236,8 +237,8 @@ namespace MtFract
 					txtPanPixels.Text = m_data.PanPix.ToString();
 
 					//Center
-					txtReal.Text = m_data.ZoomCenter.xD.ToString(DEC_FORMAT);
-					txtImaginary.Text = m_data.ZoomCenter.yD.ToString(DEC_FORMAT);
+					txtReal.Text = CenterText(m_data.ZoomCenter.xB);
+					txtImaginary.Text = CenterText(m_data.ZoomCenter.yB);
 
 					//Save File
 					txtFilePath.Text = m_data.SavePath;
@@ -254,14 +255,20 @@ namespace MtFract
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}
 
+			/// <summary>Center coordinate with all its digits (at least 29, like the old decimal format).</summary>
+			private static string CenterText(BigFloat value)
+			{
+				return value.ToString(Math.Max(29, value.SignificantDigits));
+			}
+
 			public void ReturnCenterPoint()
 			{
 				//frmMain modified it's copy of m_data
 				try
 				{
 					//get CenterPoint
-					txtReal.Text = m_data.ZoomCenter.xD.ToString(DEC_FORMAT);
-					txtImaginary.Text = m_data.ZoomCenter.yD.ToString(DEC_FORMAT);
+					txtReal.Text = CenterText(m_data.ZoomCenter.xB);
+					txtImaginary.Text = CenterText(m_data.ZoomCenter.yB);
 
 					//show form again
 					this.Show();
