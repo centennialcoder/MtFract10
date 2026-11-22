@@ -25,6 +25,7 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Buffers;
 
 
 namespace MtFract
@@ -1040,6 +1041,10 @@ namespace MtFract
 				eShortCut colShortcut;
 				int[] colOut = new int[PlotRect.Height];	//output array
 
+				//rows that need a full Double calculation are collected and done together with SIMD
+				int[] simdRows = null;
+				int simdCount = 0;
+
 				//try no error trapping to increase speed - must trap inside thread however
 				//every outside variable used here needs a lock
 				//		ReadOnly? - curCol, complexRect, iterStep, m_PanRect, PlotRect, rVal
@@ -1114,7 +1119,9 @@ namespace MtFract
 								switch (_dataType)
 								{
 									case eDataType.Double:
-										colOut[row] = MandNumber(rVal.val, _rowY[row], _numIterations);
+										//calculated after the loop, several rows at a time (MandelSimd)
+										simdRows ??= ArrayPool<int>.Shared.Rent(colOut.Length);
+										simdRows[simdCount++] = row;
 										break;
 
 									case eDataType.Decimal:
@@ -1124,8 +1131,41 @@ namespace MtFract
 								break;
 						}
 					}//next row
+
+					//Double rows: compute them together with SIMD
+					if (simdCount > 0)
+					{
+						if (simdCount == colOut.Length)
+						{
+							//whole column (the usual case)
+							MandelSimd.Compute(rVal.val, _rowY.AsSpan(0, colOut.Length), colOut, _numIterations);
+						}
+						else
+						{
+							double[] ys = ArrayPool<double>.Shared.Rent(simdCount);
+							int[] counts = ArrayPool<int>.Shared.Rent(simdCount);
+							try
+							{
+								for (int k = 0; k < simdCount; k++)
+									ys[k] = _rowY[simdRows[k]];
+								MandelSimd.Compute(rVal.val, ys.AsSpan(0, simdCount), counts.AsSpan(0, simdCount), _numIterations);
+								for (int k = 0; k < simdCount; k++)
+									colOut[simdRows[k]] = counts[k];
+							}
+							finally
+							{
+								ArrayPool<double>.Shared.Return(ys);
+								ArrayPool<int>.Shared.Return(counts);
+							}
+						}
+					}
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
+				finally
+				{
+					if (simdRows != null)
+						ArrayPool<int>.Shared.Return(simdRows);
+				}
 				return colOut;
 			}
 

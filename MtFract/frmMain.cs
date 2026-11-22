@@ -178,8 +178,8 @@ namespace MtFract
 						setDataType(eDataType.Double);
 
 						//Plot initial Mandelbrot
-						Log.Info("Initial plot {0}x{1}, {2} iterations, {3} x{4}", picFractal.Width, picFractal.Height,
-							DEFAULT_ITERATIONS, DEFAULT_CYCLE_TYPE, DEFAULT_CYCLE_FACTOR);
+						Log.Info("Initial plot {0}x{1}, {2} iterations, {3} x{4}, SIMD {5}", picFractal.Width, picFractal.Height,
+							DEFAULT_ITERATIONS, DEFAULT_CYCLE_TYPE, DEFAULT_CYCLE_FACTOR, MandelSimd.Description);
 						_plot.CalcPlot(_recalcAll);
 						_recalcAll = false;
 
@@ -1282,13 +1282,13 @@ namespace MtFract
 				string config = "Release";
 #endif
 				string line = string.Format(System.Globalization.CultureInfo.InvariantCulture,
-					"{0:yyyy-MM-dd HH:mm:ss}  view {16}  {1}  .NET {2}  {3} cores  {4}x{5}  {6} iter  {7}  {8} x{9}  {10}  best {11:0} ms  avg {12:0} ms  {13:0.00} MPix/s  runs [{14}]  checksum {15:X16}",
+					"{0:yyyy-MM-dd HH:mm:ss}  view {16}  {1}  .NET {2}  {3} cores  {4}x{5}  {6} iter  {7}  {8} x{9}  {10}  best {11:0} ms  avg {12:0} ms  {13:0.00} MPix/s  runs [{14}]  checksum {15:X16}  simd {17}",
 					DateTime.Now, config, Environment.Version, Environment.ProcessorCount,
 					picFractal.Width, picFractal.Height, _params.NumIter, _plot.DataType,
 					_colors.CycleType, _colors.CycleFactor, Path.GetFileName(_colors.ColorFile),
 					best, avg, mpix / (best / 1000.0),
 					string.Join(", ", _benchTimesMs.ConvertAll(ms => ms.ToString("0", System.Globalization.CultureInfo.InvariantCulture))),
-					_plot.IterationChecksum(), viewName);
+					_plot.IterationChecksum(), viewName, MandelSimd.Description);
 				string file = Path.Combine(AppContext.BaseDirectory, "MtFract bench.txt");
 				File.AppendAllText(file, line + Environment.NewLine);
 				Log.Info("Bench: " + line);
