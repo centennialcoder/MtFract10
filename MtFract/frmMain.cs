@@ -194,7 +194,7 @@ namespace MtFract
 						_frmParams.Hide();
 						_frmColorMap = new frmColorMap(_colors);
 						_frmColorMap.Hide();
-						this.Text = string.Format("MTFrac ({0},{1})", picFractal.Width, picFractal.Height);
+						updateTitle();
 						lblFileName.Text = _series.NextSaveFile;
 
 						//create plot
@@ -285,7 +285,7 @@ namespace MtFract
 						picWd = picFractal.Width;
 						picHt = picFractal.Height;
 						string sSize = string.Format("({0},{1})", picWd, picHt);
-						this.Text = "MTFrac " + sSize;
+						updateTitle();
 						Log.Info("picFractal size now " + sSize);
 						if (picWd < 10)
 							picWd = 10;
@@ -1433,6 +1433,17 @@ namespace MtFract
 			}
 
 			/// <summary>
+			/// Title bar: picture size plus total magnification relative to the home view.
+			/// </summary>
+			private void updateTitle()
+			{
+				string s = string.Format("MTFrac ({0},{1})", picFractal.Width, picFractal.Height);
+				if (_plot != null)
+					s += "   Zoom " + Plot.FormatMagnification(_plot.Magnification);
+				this.Text = s;
+			}
+
+			/// <summary>
 			/// Plotting has finished: update time, set title, save file
 			/// </summary>
 			private void updatePlotInfoInUiThread()
@@ -1447,6 +1458,7 @@ namespace MtFract
 					resetPanRect();
 
 					lblRenderTime.Text = renderTimeString();
+					updateTitle();
 					Log.Info("Render took {0} ({1:0} ms)", lblRenderTime.Text, _plot.LastRenderTime.TotalMilliseconds);
 					_benchResultReady = true;
 					lblFileName.Text = _series.NextSaveFileShort;

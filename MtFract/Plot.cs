@@ -185,6 +185,35 @@ namespace MtFract
 				get { return _complexRect; }
 			}
 
+			/// <summary>Height of the complex plane in the home (reset) view.</summary>
+			public const double HOME_HEIGHT = 2.6;
+
+			/// <summary>
+			/// Total magnification relative to the home view. Based on height, so it
+			/// does not depend on the window's aspect ratio.
+			/// </summary>
+			public double Magnification
+			{
+				get { return HOME_HEIGHT / _complexRect.height; }
+			}
+
+			/// <summary>Formats a magnification as 1.5x, 10.4Kx, 256Mx, ... or 1.23e+25x.</summary>
+			public static string FormatMagnification(double mag)
+			{
+				if (double.IsNaN(mag) || double.IsInfinity(mag) || mag <= 0) return "?x";
+				string[] suffixes = { "", "K", "M", "G", "T", "P", "E" };
+				int idx = 0;
+				double v = mag;
+				while (v >= 999.5 && idx < suffixes.Length - 1)
+				{
+					v /= 1000.0;
+					idx++;
+				}
+				if (v >= 999.5) return mag.ToString("0.00e+00") + "x";
+				string num = (v >= 99.95) ? v.ToString("0") : (v >= 9.995) ? v.ToString("0.#") : v.ToString("0.##");
+				return num + suffixes[idx] + "x";
+			}
+
 			/// <summary>When to render on the GPU (see eGpuMode).</summary>
 			public eGpuMode GpuMode
 			{
@@ -674,8 +703,8 @@ namespace MtFract
 					_mustReset = false;
 					_complexRect.x0 = -2.0;
 					_complexRect.y0 = 1.3;
-					_complexRect.width = 2.6 * _plotRect.Width / _plotRect.Height;
-					_complexRect.height = 2.6;
+					_complexRect.width = HOME_HEIGHT * _plotRect.Width / _plotRect.Height;
+					_complexRect.height = HOME_HEIGHT;
 					//force complete recalculation
 					forceTotalRecalc = true;
 					ResetPanZoom();
