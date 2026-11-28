@@ -204,10 +204,10 @@ namespace MtFract
 				get { return HOME_HEIGHT / _complexRect.height; }
 			}
 
-			/// <summary>Formats a magnification as 1.5x, 10.4Kx, 256Mx, ... or 1.23e+25x.</summary>
+			/// <summary>Formats a magnification as 1.5, 10.4K, 256M, ... or 1.23e+25.</summary>
 			public static string FormatMagnification(double mag)
 			{
-				if (double.IsNaN(mag) || double.IsInfinity(mag) || mag <= 0) return "?x";
+				if (double.IsNaN(mag) || double.IsInfinity(mag) || mag <= 0) return "?";
 				string[] suffixes = { "", "K", "M", "G", "T", "P", "E" };
 				int idx = 0;
 				double v = mag;
@@ -216,9 +216,9 @@ namespace MtFract
 					v /= 1000.0;
 					idx++;
 				}
-				if (v >= 999.5) return mag.ToString("0.00e+00") + "x";
+				if (v >= 999.5) return mag.ToString("0.00e+00");
 				string num = (v >= 99.95) ? v.ToString("0") : (v >= 9.995) ? v.ToString("0.#") : v.ToString("0.##");
-				return num + suffixes[idx] + "x";
+				return num + suffixes[idx];
 			}
 
 			/// <summary>When to render on the GPU (see eGpuMode).</summary>

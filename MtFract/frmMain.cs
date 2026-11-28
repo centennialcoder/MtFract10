@@ -72,8 +72,8 @@ namespace MtFract
 			private bool _recalcAll;
 
 			//Defaults (also the standard benchmark setup)
-			private const int DEFAULT_PLOT_WIDTH = 1024;
-			private const int DEFAULT_PLOT_HEIGHT = 768;
+			private const int DEFAULT_PLOT_WIDTH = 1920;
+			private const int DEFAULT_PLOT_HEIGHT = 1080;
 
 			//Benchmark picture size (MtFract.exe --bench): big enough to time well
 			private const int BENCH_PLOT_WIDTH = 1920;
@@ -166,12 +166,16 @@ namespace MtFract
 						menuMain.Location = new Point(0, 0);
 						toolStrip1.Location = new Point(menuMain.Right, 0);
 						int picTop = Math.Max(menuMain.Bottom, toolStrip1.Bottom);
-						//default picture size 1024 x 768 pixels
+						//default picture size 1920 x 1080 (full HD), shrunk at 16:9 if the window would not fit the screen
 						//(benchmark mode uses a bigger picture so the times are long enough to measure well)
 						int plotWidth = (Program.BenchRuns > 0) ? BENCH_PLOT_WIDTH : DEFAULT_PLOT_WIDTH;
 						int plotHeight = (Program.BenchRuns > 0) ? BENCH_PLOT_HEIGHT : DEFAULT_PLOT_HEIGHT;
+						if (Program.BenchRuns == 0) fitPlotToScreen(picTop, ref plotWidth, ref plotHeight);
 						this.ClientSize = new Size(plotWidth, picTop + plotHeight);
+						//sized by hand in frmMain_Resize (so it can be kept to even sizes), not by anchoring
+						picFractal.Anchor = AnchorStyles.Top | AnchorStyles.Left;
 						picFractal.SetBounds(0, picTop, plotWidth, plotHeight);
+						CenterToScreen();	//the default cascade position would push a big window off the bottom
 
 						//Load Toolstrip images
 						toolStrip1.ImageList = GetResourceImages();	
@@ -323,9 +327,12 @@ namespace MtFract
 					{
 						if (_plot == null) return;
 
-						//How much did picFractal increase in size
-						picWd = picFractal.Width;
-						picHt = picFractal.Height;
+						//picFractal fills the client area below the toolbar, rounded down to even sizes
+						//(H.264/H.265 in yuv420p, the usual ffmpeg video format, needs an even width and height)
+						picWd = Math.Max(10, this.ClientSize.Width) & ~1;
+						picHt = Math.Max(10, this.ClientSize.Height - picFractal.Top) & ~1;
+						if (picFractal.Width != picWd || picFractal.Height != picHt)
+							picFractal.Size = new Size(picWd, picHt);
 						string sSize = string.Format("({0},{1})", picWd, picHt);
 						updateTitle();
 						Log.Info("picFractal size now " + sSize);
@@ -1593,6 +1600,25 @@ namespace MtFract
 
 				//change status
 				_plot.RenderStatus = eRenderStatus.Render_Finished;
+			}
+
+			/// <summary>
+			/// Shrinks the picture (keeping its aspect ratio) if the window, with its border, title bar
+			/// and toolbar, would not fit the screen's working area (e.g. 1920x1080 on a 1080p monitor).
+			/// </summary>
+			private void fitPlotToScreen(int picTop, ref int plotWidth, ref int plotHeight)
+			{
+				Rectangle work = Screen.FromControl(this).WorkingArea;
+				Size frame = this.Size - this.ClientSize;	//border + title bar
+				int maxWidth = work.Width - frame.Width;
+				int maxHeight = work.Height - frame.Height - picTop;
+				double scale = Math.Min(1.0, Math.Min((double)maxWidth / plotWidth, (double)maxHeight / plotHeight));
+				if (scale < 1.0)
+				{
+					plotWidth = (int)(plotWidth * scale) & ~1;
+					plotHeight = (int)(plotHeight * scale) & ~1;
+					Log.Info(string.Format("Default picture shrunk to {0}x{1} to fit the screen", plotWidth, plotHeight));
+				}
 			}
 
 			/// <summary>

@@ -23,7 +23,7 @@ zoom videos.
   exponential color cycling.
 - **Zoom series**: zooms in automatically by a fixed factor per frame and saves each frame as a
   numbered PNG (or BMP), ready to assemble into a video.
-- The title bar shows the total magnification, e.g. `Zoom 10.4Kx`.
+- The title bar shows the total magnification, e.g. `Zoom 10.4K`.
 
 ## Requirements
 
