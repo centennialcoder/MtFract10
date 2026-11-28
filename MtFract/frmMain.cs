@@ -279,6 +279,12 @@ namespace MtFract
 						_smoothMenuItem.CheckedChanged += smoothMenuItem_CheckedChanged;
 						optionsToolStripMenuItem.DropDownItems.Add(_smoothMenuItem);
 
+						//progress in the title bar, updated once a second
+						var statusTimer = new System.Windows.Forms.Timer(this.components);
+						statusTimer.Interval = 1000;
+						statusTimer.Tick += statusTimer_Tick;
+						statusTimer.Start();
+
 						//Options > Anti-aliasing samples (used by the AA button)
 						_aaSamplesMenuItem = new ToolStripMenuItem("Anti-aliasing samples");
 						_aaSamplesMenuItem.ToolTipText = "Samples per edge pixel with the AA button on (only pixels whose color differs from a neighbor)";
@@ -2061,8 +2067,36 @@ namespace MtFract
 			{
 				string s = string.Format("MTFrac ({0},{1})", picFractal.Width, picFractal.Height);
 				if (_plot != null)
+				{
 					s += "   Zoom " + Plot.FormatMagnification(_plot.Magnification);
-				this.Text = s;
+					string status = progressText();
+					if (status != null)
+						s += "   " + status;
+				}
+				if (this.Text != s)
+					this.Text = s;
+			}
+
+			/// <summary>"Calculating 88%", "AA 2x2 40%", "Fine detail 4x4 37%" while rendering, otherwise null.</summary>
+			private string progressText()
+			{
+				if (_plot == null || _plot.RenderStatus != eRenderStatus.Render_InProgress) return null;
+				int pct = (int)(_plot.ProgressFraction * 100);
+				switch (_plot.ProgressPhase)
+				{
+					case Plot.eProgressPhase.Reference: return "Reference orbit";
+					case Plot.eProgressPhase.Calculating: return "Calculating " + pct + "%";
+					case Plot.eProgressPhase.AaQuick: return string.Format("AA {0}x{0} {1}%", _plot.ProgressSamples, pct);
+					case Plot.eProgressPhase.AaFine: return string.Format("Fine detail {0}x{0} {1}%", _plot.ProgressSamples, pct);
+					default: return null;
+				}
+			}
+
+			private void statusTimer_Tick(object sender, EventArgs e)
+			{
+				//progress in the title bar, once a second (the finished render calls updateTitle itself)
+				if (_plot != null && (_plot.RenderStatus == eRenderStatus.Render_InProgress || this.Text.EndsWith("%") || this.Text.EndsWith("orbit")))
+					updateTitle();
 			}
 
 			/// <summary>

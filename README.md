@@ -19,6 +19,9 @@ zoom videos.
   stepping (`n − log₂(ln|z|)`, see `MtFract/SmoothIter.cs`).
 - **Adaptive anti-aliasing**: only pixels whose color differs from a neighbor get extra samples
   (2×2 up to 8×8, default 4×4), so edges and filaments are smoothed while flat areas cost nothing.
+  A quick 2×2 pass is shown first. The fine pass then adds the rest of the samples, so the total work
+  is the same as a single pass.
+- **Progress** in the title bar, updated every second: `Calculating 88%`, `AA 2x2 40%`, `Fine detail 4x4 37%`.
 - **Color maps**: Fractint-style `.map` files (in `ColorMaps/`), with linear, geometric or
   exponential color cycling.
 - **Zoom series**: zooms in automatically by a fixed factor per frame and saves each frame as a

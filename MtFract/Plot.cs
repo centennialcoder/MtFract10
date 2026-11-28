@@ -26,6 +26,7 @@ using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Buffers;
+using System.Collections.Generic;
 
 
 namespace MtFract
@@ -337,6 +338,37 @@ namespace MtFract
 			}
 
 			/// <summary>Pixels refined by the last adaptive pass, and how long it took.</summary>
+			/// <summary>What a render (or recolor) is doing now, for the progress shown in the title bar.</summary>
+			public enum eProgressPhase { None, Reference, Calculating, AaQuick, AaFine }
+
+			private volatile int _progressPhase;		//eProgressPhase
+			private long _progressDone, _progressTotal;
+			private volatile int _progressSamples;
+
+			public eProgressPhase ProgressPhase => (eProgressPhase)_progressPhase;
+
+			/// <summary>0..1 of the current phase.</summary>
+			public double ProgressFraction
+			{
+				get
+				{
+					long total = System.Threading.Interlocked.Read(ref _progressTotal);
+					long done = System.Threading.Interlocked.Read(ref _progressDone);
+					return total > 0 ? Math.Min(1.0, (double)done / total) : 0.0;
+				}
+			}
+
+			/// <summary>N of the N x N anti-aliasing pass in progress.</summary>
+			public int ProgressSamples => _progressSamples;
+
+			private void SetProgress(eProgressPhase phase, long total, int samples = 0)
+			{
+				System.Threading.Interlocked.Exchange(ref _progressDone, 0);
+				System.Threading.Interlocked.Exchange(ref _progressTotal, total);
+				_progressSamples = samples;
+				_progressPhase = (int)phase;
+			}
+
 			public int LastAaRefined { get; private set; }
 			public TimeSpan LastAaTime { get; private set; }
 
@@ -781,6 +813,7 @@ namespace MtFract
 					}
 					if (_adaptiveAa && refineAa)
 						RefineAdaptiveAa();
+					SetProgress(eProgressPhase.None, 0);
 					_pixDirty = true;
 					FlushPixelsToBitmap();
 
@@ -1164,6 +1197,7 @@ namespace MtFract
 					ReferenceOrbit orbit = null;
 					if (_usePerturbation)
 					{
+						SetProgress(eProgressPhase.Reference, 0);
 						orbit = PrepareReferenceOrbit(refCol, refRow);
 						if (orbit == null)
 						{
@@ -1209,6 +1243,7 @@ namespace MtFract
 					}
 
 					ParallelLoopResult result = default;
+					SetProgress(eProgressPhase.Calculating, PlotRect.Width - startCol);
 					if (!gpuDone)
 					{
 					if (_usePerturbation)
@@ -1244,6 +1279,7 @@ namespace MtFract
 
 						//set pixels for this col in bmpPlot
 						SetColPixelsInBmp(col, nextPlot[col], nextFrac[col]);
+						System.Threading.Interlocked.Increment(ref _progressDone);
 
 						//test if we want to pause
 						if (RenderStatus == eRenderStatus.Render_Paused)
@@ -1268,6 +1304,7 @@ namespace MtFract
 					//adaptive anti-aliasing: extra samples where neighboring colors differ (whole picture done only)
 					if (_adaptiveAa && (gpuDone || result.IsCompleted))
 						RefineAdaptiveAa();
+					SetProgress(eProgressPhase.None, 0);
 
 					//copy all the colors into the bitmap
 					_pixDirty = true;
@@ -1545,96 +1582,153 @@ namespace MtFract
 						}
 					});
 
-					//2. refine marked pixels (each writes only its own bytes; marks were all decided above)
+					//2. the marked rows of each column (kept for both passes)
 					int S = _aaSamples;
-					double[] offs = new double[S];
-					for (int i = 0; i < S; i++)
-						offs[i] = (i + 0.5) / S - 0.5;		//sample centers inside the pixel, -0.5 .. 0.5
-					bool pert = _usePerturbation && _refOrbit != null;
-					ReferenceOrbit orbit = _refOrbit;
-					int refCol = w / 2, refRow = h / 2;		//same reference pixel as the render
-					double sx = _pixStepX, sy = _pixStepY;
-					int maxIt = _numIterations;
-					bool smooth = _smooth;
-					Coloring colors = _colorLookup;
-					int n = S * S;
-					int refined = 0;
-
-					Parallel.For(0, w, () => 0, (col, state, count) =>
+					int[][] colRows = new int[w][];
+					long totalMarked = 0;
+					Parallel.For(0, w, () => 0L, (col, state, sub) =>
 					{
-						if (RenderStatus != eRenderStatus.Render_InProgress)
-						{
-							state.Stop();
-							return count;
-						}
-						//marked rows of this column
 						int m = 0;
-						int[] rows = ArrayPool<int>.Shared.Rent(h);
+						for (int row = 0; row < h; row++)
+							if (mark[row * w + col]) m++;
+						if (m == 0) return sub;
+						int[] rows = new int[m];
+						m = 0;
 						for (int row = 0; row < h; row++)
 							if (mark[row * w + col]) rows[m++] = row;
-						if (m == 0)
-						{
-							ArrayPool<int>.Shared.Return(rows);
-							return count;
-						}
+						colRows[col] = rows;
+						return sub + m;
+					},
+					sub => System.Threading.Interlocked.Add(ref totalMarked, sub));
 
-						//one batch per sub-column: all marked pixels x S sub-rows, so the SIMD lanes stay full
-						int pts = m * S;
-						double[] ys = ArrayPool<double>.Shared.Rent(pts);
-						int[] cnts = ArrayPool<int>.Shared.Rent(pts);
-						byte[] fr = ArrayPool<byte>.Shared.Rent(pts);
-						int[] sums = new int[m * 3];		//B, G, R per marked pixel
-						try
+					//3. refine: first a quick 2 x 2 pass (shown as soon as it is done), then the rest of the S x S grid.
+					//The 2 x 2 samples are part of the S x S grid (indices a and S-1-a in each direction), so the
+					//fine pass only adds the other samples and the total work is the same as S x S alone.
+					int[][] colSums = new int[w][];		//B, G, R sums per marked pixel, across both passes
+					int[] all = new int[S];
+					for (int i = 0; i < S; i++) all[i] = i;
+					bool completed;
+					if (S > 2)
+					{
+						int a = (S - 2) / 4;
+						int[] quick = { a, S - 1 - a };
+						var rest = new List<int>();
+						for (int j = 0; j < S; j++)
+							if (j != quick[0] && j != quick[1]) rest.Add(j);
+						int[] restRows = rest.ToArray();
+
+						SetProgress(eProgressPhase.AaQuick, totalMarked, 2);
+						completed = RunAaSamples(colRows, colSums, S, quick, i => quick, 4);
+						if (completed)
 						{
-							double x0 = pert ? 0.0 : (double)(_complexRect.x0D + iterStep.xD * col);
+							Log.Info("Adaptive AA 2x2 preview of {0:#,0} pixels in {1:0} ms", totalMarked, watch.Elapsed.TotalMilliseconds);
+							SetProgress(eProgressPhase.AaFine, totalMarked, S);
+							completed = RunAaSamples(colRows, colSums, S, all,
+								i => (i == quick[0] || i == quick[1]) ? restRows : all, S * S);
+						}
+					}
+					else
+					{
+						SetProgress(eProgressPhase.AaQuick, totalMarked, S);
+						completed = RunAaSamples(colRows, colSums, S, all, i => all, S * S);
+					}
+
+					int refined = completed ? (int)totalMarked : 0;
+					LastAaRefined = refined;
+					LastAaTime = watch.Elapsed;
+					Log.Info("Adaptive AA {0}x{0}: refined {1:#,0} of {2:#,0} pixels ({3:0.0}%) in {4:0} ms{5}", S, totalMarked,
+						w * h, 100.0 * totalMarked / (w * h), watch.Elapsed.TotalMilliseconds, completed ? "" : " (stopped)");
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			/// <summary>
+			/// One anti-aliasing pass: for every marked pixel, adds the samples (xIdx[i], yIdxFor(xIdx[i])[j]) of the
+			/// S x S grid to its sums, then writes sums / divisor into the pixel buffer (so the picture shows this pass).
+			/// Returns false if the render was paused or stopped.
+			/// </summary>
+			private bool RunAaSamples(int[][] colRows, int[][] colSums, int S, int[] xIdx, Func<int, int[]> yIdxFor, int divisor)
+			{
+				byte[] buf = _pixels;
+				int w = _pixW, h = _pixH, stride = _pixStride;
+				double[] offs = new double[S];
+				for (int i = 0; i < S; i++)
+					offs[i] = (i + 0.5) / S - 0.5;		//sample centers inside the pixel, -0.5 .. 0.5
+				bool pert = _usePerturbation && _refOrbit != null;
+				ReferenceOrbit orbit = _refOrbit;
+				int refCol = w / 2, refRow = h / 2;		//same reference pixel as the render
+				double sx = _pixStepX, sy = _pixStepY;
+				int maxIt = _numIterations;
+				bool smooth = _smooth;
+				Coloring colors = _colorLookup;
+
+				ParallelLoopResult result = Parallel.For(0, w, (col, state) =>
+				{
+					if (RenderStatus != eRenderStatus.Render_InProgress)
+					{
+						state.Stop();
+						return;
+					}
+					int[] rows = colRows[col];
+					if (rows == null) return;
+					int m = rows.Length;
+					int[] sums = colSums[col] ??= new int[m * 3];
+
+					int maxPts = m * S;
+					double[] ys = ArrayPool<double>.Shared.Rent(maxPts);
+					int[] cnts = ArrayPool<int>.Shared.Rent(maxPts);
+					byte[] fr = ArrayPool<byte>.Shared.Rent(maxPts);
+					try
+					{
+						double x0 = pert ? 0.0 : (double)(_complexRect.x0D + iterStep.xD * col);
+						foreach (int i in xIdx)
+						{
+							//one batch per sub-column: all marked pixels x its sub-rows, so the SIMD lanes stay full
+							int[] yIdx = yIdxFor(i);
+							int ny = yIdx.Length;
+							if (ny == 0) continue;
+							int pts = m * ny;
 							for (int k = 0; k < m; k++)
 							{
 								int row = rows[k];
-								for (int j = 0; j < S; j++)
-									ys[k * S + j] = pert ? -(row - refRow + offs[j]) * sy : _rowY[row] - offs[j] * sy;
-							}
-							for (int i = 0; i < S; i++)
-							{
-								if (pert)
-									MandelPerturb.ComputePoints(orbit, (col - refCol + offs[i]) * sx, ys.AsSpan(0, pts),
-										cnts.AsSpan(0, pts), fr.AsSpan(0, pts), maxIt);
-								else
-									MandelSimd.Compute(x0 + offs[i] * sx, ys.AsSpan(0, pts), cnts.AsSpan(0, pts),
-										fr.AsSpan(0, pts), maxIt);
-								for (int p = 0; p < pts; p++)
+								for (int jj = 0; jj < ny; jj++)
 								{
-									Color c = smooth ? colors.ColorLookupSmooth(cnts[p], fr[p], maxIt)
-										: colors.ColorLookup(cnts[p], maxIt);
-									int s3 = (p / S) * 3;
-									sums[s3] += c.B; sums[s3 + 1] += c.G; sums[s3 + 2] += c.R;
+									double oy = offs[yIdx[jj]];
+									ys[k * ny + jj] = pert ? -(row - refRow + oy) * sy : _rowY[row] - oy * sy;
 								}
 							}
-							for (int k = 0; k < m; k++)
+							if (pert)
+								MandelPerturb.ComputePoints(orbit, (col - refCol + offs[i]) * sx, ys.AsSpan(0, pts),
+									cnts.AsSpan(0, pts), fr.AsSpan(0, pts), maxIt);
+							else
+								MandelSimd.Compute(x0 + offs[i] * sx, ys.AsSpan(0, pts), cnts.AsSpan(0, pts),
+									fr.AsSpan(0, pts), maxIt);
+							for (int p = 0; p < pts; p++)
 							{
-								int o = rows[k] * stride + col * 3;
-								buf[o] = (byte)((sums[k * 3] + n / 2) / n);
-								buf[o + 1] = (byte)((sums[k * 3 + 1] + n / 2) / n);
-								buf[o + 2] = (byte)((sums[k * 3 + 2] + n / 2) / n);
+								Color c = smooth ? colors.ColorLookupSmooth(cnts[p], fr[p], maxIt)
+									: colors.ColorLookup(cnts[p], maxIt);
+								int s3 = (p / ny) * 3;
+								sums[s3] += c.B; sums[s3 + 1] += c.G; sums[s3 + 2] += c.R;
 							}
-							count += m;
 						}
-						finally
+						for (int k = 0; k < m; k++)
 						{
-							ArrayPool<int>.Shared.Return(rows);
-							ArrayPool<double>.Shared.Return(ys);
-							ArrayPool<int>.Shared.Return(cnts);
-							ArrayPool<byte>.Shared.Return(fr);
+							int o = rows[k] * stride + col * 3;
+							buf[o] = (byte)((sums[k * 3] + divisor / 2) / divisor);
+							buf[o + 1] = (byte)((sums[k * 3 + 1] + divisor / 2) / divisor);
+							buf[o + 2] = (byte)((sums[k * 3 + 2] + divisor / 2) / divisor);
 						}
-						return count;
-					},
-					count => System.Threading.Interlocked.Add(ref refined, count));
-
-					LastAaRefined = refined;
-					LastAaTime = watch.Elapsed;
-					Log.Info("Adaptive AA {0}x{0}: refined {1:#,0} of {2:#,0} pixels ({3:0.0}%) in {4:0} ms", S, refined,
-						w * h, 100.0 * refined / (w * h), watch.Elapsed.TotalMilliseconds);
-				}
-				catch (Exception ex) { cErrlog.Log(ex); }
+						_pixDirty = true;		//the screen picks up finished columns as they come
+						System.Threading.Interlocked.Add(ref _progressDone, m);
+					}
+					finally
+					{
+						ArrayPool<double>.Shared.Return(ys);
+						ArrayPool<int>.Shared.Return(cnts);
+						ArrayPool<byte>.Shared.Return(fr);
+					}
+				});
+				return result.IsCompleted;
 			}
 
 			/// <summary>Copies a point of the previous plot (count and, if wanted, its smooth fraction).</summary>
