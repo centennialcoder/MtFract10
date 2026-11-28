@@ -91,6 +91,10 @@ namespace MtFract
 			private byte[][] fracPlot;					//smooth-coloring fraction of each pixel (SmoothIter); a column may be null
 			private byte[][] nextFrac;					//fractions for nextPlot
 			private bool _smooth = true;				//compute fractions and blend colors between bands
+			private bool _adaptiveAa;					//extra samples on pixels whose color differs from a neighbor
+			private int _aaSamples = 4;					//samples per side on those pixels
+			/// <summary>A pixel is refined if any channel differs by more than this from one of its 8 neighbors.</summary>
+			public const int AA_COLOR_THRESHOLD = 16;
 			private bool _isAa;							//2x anti-aliasing
 
 			//Wait for next recalc flags
@@ -314,6 +318,28 @@ namespace MtFract
 				set { _smooth = value; }
 			}
 
+			/// <summary>
+			/// Adaptive anti-aliasing: after the picture is rendered, pixels whose color differs from a neighbor's
+			/// get AaSamples x AaSamples samples, averaged. Flat areas keep their single sample.
+			/// Recolor() applies a change to the current picture.
+			/// </summary>
+			public bool AdaptiveAa
+			{
+				get { return _adaptiveAa; }
+				set { _adaptiveAa = value; }
+			}
+
+			/// <summary>Samples per side for refined pixels (2 to 8; 4 = 16 samples).</summary>
+			public int AaSamples
+			{
+				get { return _aaSamples; }
+				set { _aaSamples = Math.Max(2, Math.Min(8, value)); }
+			}
+
+			/// <summary>Pixels refined by the last adaptive pass, and how long it took.</summary>
+			public int LastAaRefined { get; private set; }
+			public TimeSpan LastAaTime { get; private set; }
+
 			/// <summary>True if the finished picture has smooth-coloring fractions (rendered with Smooth on, on the CPU).</summary>
 			public bool HasFractions
 			{
@@ -532,7 +558,8 @@ namespace MtFract
 				if ((_renderStatus == eRenderStatus.Render_Finished) ||
 					(_renderStatus == eRenderStatus.Render_Paused))
 				{
-					RecolorNow();
+					//adaptive AA only on a whole picture (a paused one has unrendered columns)
+					RecolorNow(_renderStatus == eRenderStatus.Render_Finished);
 				}
 				else
 				{
@@ -732,7 +759,7 @@ namespace MtFract
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}
 
-			private void RecolorNow()
+			private void RecolorNow(bool refineAa)
 			{
 				//Recolor all pixels in bmpPlot using current Coloring
 				try
@@ -746,6 +773,8 @@ namespace MtFract
 						//for each column in plot
 						SetColPixelsInBmp(col, plot[col], fracPlot[col]);
 					}
+					if (_adaptiveAa && refineAa)
+						RefineAdaptiveAa();
 					_pixDirty = true;
 					FlushPixelsToBitmap();
 
@@ -1029,7 +1058,7 @@ namespace MtFract
 					}
 					if (_mustRecolor)
 					{
-						RecolorNow();
+						RecolorNow(false);		//the render that follows does the anti-aliasing
 					}
 
 					if (!bContinue)
@@ -1227,8 +1256,12 @@ namespace MtFract
 					);	//close parallel For
 					}	//close CPU path
 
-					//now we are finished 
+					//now we are finished
 					int lastCol;
+
+					//adaptive anti-aliasing: extra samples where neighboring colors differ (whole picture done only)
+					if (_adaptiveAa && (gpuDone || result.IsCompleted))
+						RefineAdaptiveAa();
 
 					//copy all the colors into the bitmap
 					_pixDirty = true;
@@ -1464,6 +1497,138 @@ namespace MtFract
 						ArrayPool<int>.Shared.Return(simdRows);
 				}
 				return colOut;
+			}
+
+			/// <summary>
+			/// Adaptive anti-aliasing over the finished pixel buffer:
+			/// 1. mark every pixel whose color differs (any channel > AA_COLOR_THRESHOLD) from one of its 8 neighbors;
+			/// 2. replace each marked pixel by the average color of an S x S grid of samples inside it.
+			/// Uses the same engine as the render (double SIMD, or perturbation from the same reference orbit).
+			/// Stops early if the render is paused or stopped.
+			/// </summary>
+			private void RefineAdaptiveAa()
+			{
+				try
+				{
+					Stopwatch watch = Stopwatch.StartNew();
+					byte[] buf = _pixels;
+					int w = _pixW, h = _pixH, stride = _pixStride;
+					if (buf == null || w != PlotRect.Width || h != PlotRect.Height || _rowY == null || _rowY.Length < h)
+						return;
+					int T = AA_COLOR_THRESHOLD;
+
+					//1. mark (read-only pass: each pixel looks at its own neighbors)
+					bool[] mark = new bool[w * h];
+					Parallel.For(0, h, row =>
+					{
+						int r0 = Math.Max(0, row - 1), r1 = Math.Min(h - 1, row + 1);
+						for (int col = 0; col < w; col++)
+						{
+							int o = row * stride + col * 3;
+							int c0 = Math.Max(0, col - 1), c1 = Math.Min(w - 1, col + 1);
+							bool m = false;
+							for (int r2 = r0; r2 <= r1 && !m; r2++)
+								for (int c2 = c0; c2 <= c1; c2++)
+								{
+									int o2 = r2 * stride + c2 * 3;
+									if (Math.Abs(buf[o] - buf[o2]) > T || Math.Abs(buf[o + 1] - buf[o2 + 1]) > T ||
+										Math.Abs(buf[o + 2] - buf[o2 + 2]) > T)
+									{ m = true; break; }
+								}
+							mark[row * w + col] = m;
+						}
+					});
+
+					//2. refine marked pixels (each writes only its own bytes; marks were all decided above)
+					int S = _aaSamples;
+					double[] offs = new double[S];
+					for (int i = 0; i < S; i++)
+						offs[i] = (i + 0.5) / S - 0.5;		//sample centers inside the pixel, -0.5 .. 0.5
+					bool pert = _usePerturbation && _refOrbit != null;
+					ReferenceOrbit orbit = _refOrbit;
+					int refCol = w / 2, refRow = h / 2;		//same reference pixel as the render
+					double sx = _pixStepX, sy = _pixStepY;
+					int maxIt = _numIterations;
+					bool smooth = _smooth;
+					Coloring colors = _colorLookup;
+					int n = S * S;
+					int refined = 0;
+
+					Parallel.For(0, w, () => 0, (col, state, count) =>
+					{
+						if (RenderStatus != eRenderStatus.Render_InProgress)
+						{
+							state.Stop();
+							return count;
+						}
+						//marked rows of this column
+						int m = 0;
+						int[] rows = ArrayPool<int>.Shared.Rent(h);
+						for (int row = 0; row < h; row++)
+							if (mark[row * w + col]) rows[m++] = row;
+						if (m == 0)
+						{
+							ArrayPool<int>.Shared.Return(rows);
+							return count;
+						}
+
+						//one batch per sub-column: all marked pixels x S sub-rows, so the SIMD lanes stay full
+						int pts = m * S;
+						double[] ys = ArrayPool<double>.Shared.Rent(pts);
+						int[] cnts = ArrayPool<int>.Shared.Rent(pts);
+						byte[] fr = ArrayPool<byte>.Shared.Rent(pts);
+						int[] sums = new int[m * 3];		//B, G, R per marked pixel
+						try
+						{
+							double x0 = pert ? 0.0 : (double)(_complexRect.x0D + iterStep.xD * col);
+							for (int k = 0; k < m; k++)
+							{
+								int row = rows[k];
+								for (int j = 0; j < S; j++)
+									ys[k * S + j] = pert ? -(row - refRow + offs[j]) * sy : _rowY[row] - offs[j] * sy;
+							}
+							for (int i = 0; i < S; i++)
+							{
+								if (pert)
+									MandelPerturb.ComputePoints(orbit, (col - refCol + offs[i]) * sx, ys.AsSpan(0, pts),
+										cnts.AsSpan(0, pts), fr.AsSpan(0, pts), maxIt);
+								else
+									MandelSimd.Compute(x0 + offs[i] * sx, ys.AsSpan(0, pts), cnts.AsSpan(0, pts),
+										fr.AsSpan(0, pts), maxIt);
+								for (int p = 0; p < pts; p++)
+								{
+									Color c = smooth ? colors.ColorLookupSmooth(cnts[p], fr[p], maxIt)
+										: colors.ColorLookup(cnts[p], maxIt);
+									int s3 = (p / S) * 3;
+									sums[s3] += c.B; sums[s3 + 1] += c.G; sums[s3 + 2] += c.R;
+								}
+							}
+							for (int k = 0; k < m; k++)
+							{
+								int o = rows[k] * stride + col * 3;
+								buf[o] = (byte)((sums[k * 3] + n / 2) / n);
+								buf[o + 1] = (byte)((sums[k * 3 + 1] + n / 2) / n);
+								buf[o + 2] = (byte)((sums[k * 3 + 2] + n / 2) / n);
+							}
+							count += m;
+						}
+						finally
+						{
+							ArrayPool<int>.Shared.Return(rows);
+							ArrayPool<double>.Shared.Return(ys);
+							ArrayPool<int>.Shared.Return(cnts);
+							ArrayPool<byte>.Shared.Return(fr);
+						}
+						return count;
+					},
+					count => System.Threading.Interlocked.Add(ref refined, count));
+
+					LastAaRefined = refined;
+					LastAaTime = watch.Elapsed;
+					Log.Info("Adaptive AA {0}x{0}: refined {1:#,0} of {2:#,0} pixels ({3:0.0}%) in {4:0} ms", S, refined,
+						w * h, 100.0 * refined / (w * h), watch.Elapsed.TotalMilliseconds);
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
 			}
 
 			/// <summary>Copies a point of the previous plot (count and, if wanted, its smooth fraction).</summary>

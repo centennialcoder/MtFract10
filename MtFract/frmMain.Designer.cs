@@ -73,7 +73,7 @@
 			// tmrSeries
 			// 
 			this.tmrSeries.Enabled = true;
-			this.tmrSeries.Interval = 1000;
+			this.tmrSeries.Interval = 200;
 			this.tmrSeries.Tick += new System.EventHandler(this.tmrSeries_Tick);
 			// 
 			// picFractal
@@ -348,7 +348,7 @@
 			this.btnAA.Name = "btnAA";
 			this.btnAA.Size = new System.Drawing.Size(23, 22);
 			this.btnAA.Text = "Restart";
-			this.btnAA.ToolTipText = " Anti-aliasing";
+			this.btnAA.ToolTipText = " Anti-aliasing (adaptive: extra samples on edges; Options > Anti-aliasing samples)";
 			this.btnAA.Click += new System.EventHandler(this.btnAA_Click);
 			// 
 			// cboDepth

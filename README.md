@@ -17,7 +17,8 @@ zoom videos.
   It is off by default, because single precision is only accurate for shallow views.
 - **Smooth coloring**: fractional iteration counts, so colors blend between bands instead of
   stepping (`n − log₂(ln|z|)`, see `MtFract/SmoothIter.cs`).
-- **Anti-aliasing**: 2×2 supersampling.
+- **Adaptive anti-aliasing**: only pixels whose color differs from a neighbor get extra samples
+  (2×2 up to 8×8, default 4×4), so edges and filaments are smoothed while flat areas cost nothing.
 - **Color maps**: Fractint-style `.map` files (in `ColorMaps/`), with linear, geometric or
   exponential color cycling.
 - **Zoom series**: zooms in automatically by a fixed factor per frame and saves each frame as a
@@ -50,7 +51,9 @@ Or open `MtFract.sln` in Visual Studio. The `ColorMaps` folder is copied next to
 | Render the new view | **Render** button |
 | Back to the whole set | **Restart** button |
 | Recolor without re-rendering | **Refresh** button |
-| Anti-aliasing on/off | **AA** button (right of Refresh) |
+| Anti-aliasing on/off | **AA** button (right of Refresh); applies to the current picture right away |
+| Anti-aliasing quality | Options > Anti-aliasing samples |
+| Play / pause the zoom series | ▶ / ⏸ button (right of AA); pause waits for the current frame to be saved |
 | Iteration limit | Depth drop-down on the toolbar |
 | Coordinates, size, render time, engine | Options > Parameters |
 | Color map and cycling | Options > Colors, File > Open Color Map |
@@ -64,7 +67,7 @@ Or open `MtFract.sln` in Visual Studio. The `ColorMaps` folder is copied next to
    Set the save folder, file prefix and format (PNG is the default).
 2. Click **OK**. The series runs by itself: each finished frame is saved as `MandelPic0001.png`,
    `MandelPic0002.png`, ... and the next frame starts. **Zoom > Manual** stops it.
-3. Assemble the frames with [ffmpeg](https://ffmpeg.org/):
+3. Assemble the frames with [ffmpeg](https://ffmpeg.org/) (see [Install-ffmpeg.md](Install-ffmpeg.md) for installing it):
 
 ```powershell
 ffmpeg -framerate 60 -i MandelPic%04d.png -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p zoom.mp4

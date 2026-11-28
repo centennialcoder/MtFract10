@@ -121,6 +121,15 @@ namespace MtFract
 			//Options > Smooth coloring menu item
 			private ToolStripMenuItem _smoothMenuItem;
 
+			//adaptive anti-aliasing (AA toolbar button) and Options > Anti-aliasing samples
+			private bool _aaOn;
+			private ToolStripMenuItem _aaSamplesMenuItem;
+
+			//toolbar Play/Pause for the zoom series
+			private ToolStripButton _btnSeries;
+			private bool _seriesPauseRequested;					//stop after the frame being rendered is saved
+			private eZoomType _seriesResumeType = eZoomType.SeriesIn;	//series type Play starts
+
 			//Benchmark view 2: zoomed-in area near the main cardioid's neck (center -0.74993072836, 0.05946278310),
 			//same real-axis width as Mark's 3840x2016 view, height set for the 1920x1080 benchmark picture
 			private static readonly MultiRect BENCH_ZOOM_RECT = new MultiRect(
@@ -167,6 +176,13 @@ namespace MtFract
 						//Load Toolstrip images
 						toolStrip1.ImageList = GetResourceImages();	
 						btnAA.Image = toolStrip1.ImageList.Images[toolStrip1.ImageList.Images.IndexOfKey("notAA")];
+
+						//Play/Pause button for the zoom series, right after the AA button
+						_btnSeries = new ToolStripButton();
+						_btnSeries.DisplayStyle = ToolStripItemDisplayStyle.Image;
+						_btnSeries.Click += btnSeries_Click;
+						toolStrip1.Items.Insert(toolStrip1.Items.IndexOf(btnAA) + 1, _btnSeries);
+						updateSeriesButton();
 
 						//Colors
 						string sExeFile = Assembly.GetExecutingAssembly().Location;
@@ -254,6 +270,19 @@ namespace MtFract
 						_plot.Smooth = _smoothMenuItem.Checked;
 						_smoothMenuItem.CheckedChanged += smoothMenuItem_CheckedChanged;
 						optionsToolStripMenuItem.DropDownItems.Add(_smoothMenuItem);
+
+						//Options > Anti-aliasing samples (used by the AA button)
+						_aaSamplesMenuItem = new ToolStripMenuItem("Anti-aliasing samples");
+						_aaSamplesMenuItem.ToolTipText = "Samples per edge pixel with the AA button on (only pixels whose color differs from a neighbor)";
+						foreach (int n in new[] { 2, 3, 4, 6, 8 })
+						{
+							var mi = new ToolStripMenuItem(string.Format("{0} x {0} ({1} samples)", n, n * n));
+							mi.Tag = n;
+							mi.Checked = (n == _plot.AaSamples);
+							mi.Click += aaSamplesMenuItem_Click;
+							_aaSamplesMenuItem.DropDownItems.Add(mi);
+						}
+						optionsToolStripMenuItem.DropDownItems.Add(_aaSamplesMenuItem);
 
 						Log.Info("Initial plot {0}x{1}, {2} iterations, {3} x{4}, SIMD {5}", picFractal.Width, picFractal.Height,
 							DEFAULT_ITERATIONS, DEFAULT_CYCLE_TYPE, DEFAULT_CYCLE_FACTOR, MandelSimd.Description);
@@ -547,9 +576,9 @@ namespace MtFract
 
 				private void btnAA_Click(object sender, EventArgs e)
 				{
-					_isAa = !_isAa;
-					setAA(_isAa);
-					_recalcAll = true;
+					//adaptive anti-aliasing: applied to the current picture right away (no re-render needed)
+					_aaOn = !_aaOn;
+					setAA(_aaOn);
 				}
 
 				private void cboDepth_TextChanged(object sender, EventArgs e)
@@ -584,9 +613,38 @@ namespace MtFract
 
 						bm = Properties.Resources.notAA;
 						ilOut.Images.Add("notAA", bm);
+
+						//tape-player icons for the series button
+						ilOut.Images.Add("Play", DrawPlayerIcon(false));
+						ilOut.Images.Add("Pause", DrawPlayerIcon(true));
 					}
 					catch (Exception ex) { cErrlog.Log(ex); }
 					return ilOut;
+				}
+
+				/// <summary>16x16 play (triangle) or pause (two bars) icon.</summary>
+				private static Bitmap DrawPlayerIcon(bool pause)
+				{
+					Bitmap bm = new Bitmap(16, 16);
+					using (Graphics g = Graphics.FromImage(bm))
+					{
+						g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+						g.Clear(Color.Transparent);
+						if (pause)
+						{
+							using (Brush b = new SolidBrush(Color.FromArgb(40, 40, 40)))
+							{
+								g.FillRectangle(b, 3, 2, 4, 12);
+								g.FillRectangle(b, 9, 2, 4, 12);
+							}
+						}
+						else
+						{
+							using (Brush b = new SolidBrush(Color.FromArgb(0, 140, 0)))
+								g.FillPolygon(b, new[] { new PointF(3, 1.5f), new PointF(14, 8), new PointF(3, 14.5f) });
+						}
+					}
+					return bm;
 				}
 
 			#endregion
@@ -733,6 +791,52 @@ namespace MtFract
 
 			#endregion
 
+			private void btnSeries_Click(object sender, EventArgs e)
+			{
+				//Play: start (or resume) the zoom series; Pause: stop after the current frame is saved
+				try
+				{
+					if (_plot == null || _series == null) return;
+					bool running = (_series.ZoomType != eZoomType.Manual);
+					if (running)
+					{
+						_seriesPauseRequested = !_seriesPauseRequested;	//a second click before the frame ends cancels the pause
+					}
+					else
+					{
+						//no center picked, or it is off the picture: zoom into the middle of the current view
+						MultiPt idx = ZoomCenterIndexPt();
+						if (idx.x < 0 || idx.y < 0 || idx.x >= picFractal.Width || idx.y >= picFractal.Height)
+						{
+							_series.ZoomCenter = _plot.ComplexPt(new MultiPt(
+								_plot.PlotRect.Width / 2.0, _plot.PlotRect.Height / 2.0));
+							Log.Info("Series center set to the middle of the view");
+						}
+						_seriesPauseRequested = false;
+						_series.ZoomType = _seriesResumeType;
+						Log.Info("Series started: {0} x{1}, next frame {2}", _series.ZoomType, _series.ZoomVal, _series.NextSaveFileShort);
+					}
+					updateSeriesButton();
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			private void updateSeriesButton()
+			{
+				//show Pause while the series runs, Play otherwise
+				if (_btnSeries == null || _series == null || toolStrip1.ImageList == null) return;
+				bool running = (_series.ZoomType != eZoomType.Manual) && !_seriesPauseRequested;
+				string key = running ? "Pause" : "Play";
+				if (!ReferenceEquals(_btnSeries.Tag, key))
+				{
+					_btnSeries.Tag = key;
+					_btnSeries.Image = toolStrip1.ImageList.Images[toolStrip1.ImageList.Images.IndexOfKey(key)];
+					_btnSeries.ToolTipText = running
+						? "Pause the zoom series (after this frame is saved)"
+						: "Play the zoom series (settings in Zoom > Series In; zooms into the series center, or the middle of the view)";
+				}
+			}
+
 			private void tmrSeries_Tick(object sender, EventArgs e)
 			{
 				try
@@ -749,9 +853,20 @@ namespace MtFract
 					if ((_plot.RenderStatus == eRenderStatus.Render_Finished) &&
 						(_series.ZoomType != eZoomType.Manual))
 					{
-						//Log.LogWrite("tmrSeries Starting Next Series");
-						RenderNextInSeries();
+						if (_seriesPauseRequested)
+						{	//Pause: the last frame has been saved, stop here
+							_seriesResumeType = _series.ZoomType;
+							_series.ZoomType = eZoomType.Manual;
+							_seriesPauseRequested = false;
+							Log.Info("Series paused before {0}", _series.NextSaveFileShort);
+						}
+						else
+						{
+							//Log.LogWrite("tmrSeries Starting Next Series");
+							RenderNextInSeries();
+						}
 					}
+					updateSeriesButton();
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}
@@ -1026,8 +1141,25 @@ namespace MtFract
 					//no Anti-aliasing
 					btnAA.Image = toolStrip1.ImageList.Images[toolStrip1.ImageList.Images.IndexOfKey("notAA")];
 				}
+				//adaptive: extra samples only where neighboring colors differ (the plot stays at screen size,
+				//so _isAa and the old full 2x2 supersampled plot are no longer used)
 				if (_plot != null)
-					_plot.IsAa = aaOn;
+				{
+					_plot.AdaptiveAa = aaOn;
+					_plot.Recolor();
+					Log.Info("Adaptive anti-aliasing: {0} ({1}x{1})", aaOn, _plot.AaSamples);
+				}
+			}
+
+			private void aaSamplesMenuItem_Click(object sender, EventArgs e)
+			{
+				//Options > Anti-aliasing samples: N x N samples on refined pixels
+				if (_plot == null || !(sender is ToolStripMenuItem item) || !(item.Tag is int n)) return;
+				_plot.AaSamples = n;
+				foreach (ToolStripItem other in _aaSamplesMenuItem.DropDownItems)
+					if (other is ToolStripMenuItem mi) mi.Checked = ReferenceEquals(mi, item);
+				if (_aaOn)
+					_plot.Recolor();
 			}
 
 			private void setDataType(eDataType newType)

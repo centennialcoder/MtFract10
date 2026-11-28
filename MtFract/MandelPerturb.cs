@@ -239,19 +239,40 @@ namespace MtFract
 			double stepX, double stepY, Span<int> counts, Span<byte> frac, int maxIter)
 		{
 			double dcr = (col - refCol) * stepX;
+			int rows = counts.Length;
+			double[] dcis = System.Buffers.ArrayPool<double>.Shared.Rent(rows);
+			try
+			{
+				for (int row = 0; row < rows; row++)
+					dcis[row] = RowDci(row, refRow, stepY);
+				ComputePoints(orbit, dcr, dcis.AsSpan(0, rows), counts, frac, maxIter);
+			}
+			finally
+			{
+				System.Buffers.ArrayPool<double>.Shared.Return(dcis);
+			}
+		}
+
+		/// <summary>
+		/// Any set of points with the same real offset: point k is at reference + (dcr, dcis[k]).
+		/// Used for whole columns and for the anti-aliasing samples. When frac is not empty it also
+		/// gets each escaped point's smooth-coloring fraction.
+		/// </summary>
+		public static void ComputePoints(ReferenceOrbit orbit, double dcr, ReadOnlySpan<double> dcis,
+			Span<int> counts, Span<byte> frac, int maxIter)
+		{
 			if (orbit.Length >= 2)
 			{
 				int lanes = Lanes;
-				if (lanes == 16) { Column512x2(orbit, dcr, refRow, stepY, counts, frac, maxIter); return; }
-				if (lanes == 8) { Column512(orbit, dcr, refRow, stepY, counts, frac, maxIter); return; }
-				if (lanes == 4) { Column256(orbit, dcr, refRow, stepY, counts, frac, maxIter); return; }
+				if (lanes == 16) { Column512x2(orbit, dcr, dcis, counts, frac, maxIter); return; }
+				if (lanes == 8) { Column512(orbit, dcr, dcis, counts, frac, maxIter); return; }
+				if (lanes == 4) { Column256(orbit, dcr, dcis, counts, frac, maxIter); return; }
 			}
 			bool smooth = !frac.IsEmpty;
-			for (int row = 0; row < counts.Length; row++)
+			for (int k = 0; k < counts.Length; k++)
 			{
-				double dci = -(row - refRow) * stepY;
-				counts[row] = Iterate(orbit, dcr, dci, maxIter, out byte f);
-				if (smooth) frac[row] = f;
+				counts[k] = Iterate(orbit, dcr, dcis[k], maxIter, out byte f);
+				if (smooth) frac[k] = f;
 			}
 		}
 
@@ -272,7 +293,7 @@ namespace MtFract
 
 		/// <summary>One column, 8 pixels at a time with AVX-512 arithmetic (gathers done as two AVX2 gathers).</summary>
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
-		private static unsafe void Column512(ReferenceOrbit orbit, double dcr, int refRow, double stepY,
+		private static unsafe void Column512(ReferenceOrbit orbit, double dcr, ReadOnlySpan<double> dcis,
 			Span<int> counts, Span<byte> frac, int maxIter)
 		{
 			const int L = 8;
@@ -299,7 +320,7 @@ namespace MtFract
 				if (nextRow < rows)
 				{
 					laneRow[lane] = nextRow;
-					dci = dci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+					dci = dci.WithElement(lane, dcis[nextRow]);
 					active |= 1u << lane;
 					nextRow++;
 				}
@@ -363,7 +384,7 @@ namespace MtFract
 						if (nextRow < rows)
 						{
 							laneRow[lane] = nextRow;
-							dci = dci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+							dci = dci.WithElement(lane, dcis[nextRow]);
 							nextRow++;
 						}
 						else
@@ -383,7 +404,7 @@ namespace MtFract
 		/// Same arithmetic as Column512, so the same counts.
 		/// </summary>
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
-		private static unsafe void Column512x2(ReferenceOrbit orbit, double dcr, int refRow, double stepY,
+		private static unsafe void Column512x2(ReferenceOrbit orbit, double dcr, ReadOnlySpan<double> dcis,
 			Span<int> counts, Span<byte> frac, int maxIter)
 		{
 			const int L = 8;
@@ -414,7 +435,7 @@ namespace MtFract
 				if (nextRow < rows)
 				{
 					aRow[lane] = nextRow;
-					aDci = aDci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+					aDci = aDci.WithElement(lane, dcis[nextRow]);
 					aActive |= 1u << lane;
 					nextRow++;
 				}
@@ -425,7 +446,7 @@ namespace MtFract
 				if (nextRow < rows)
 				{
 					bRow[lane] = nextRow;
-					bDci = bDci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+					bDci = bDci.WithElement(lane, dcis[nextRow]);
 					bActive |= 1u << lane;
 					nextRow++;
 				}
@@ -491,7 +512,7 @@ namespace MtFract
 						if (nextRow < rows)
 						{
 							aRow[lane] = nextRow;
-							aDci = aDci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+							aDci = aDci.WithElement(lane, dcis[nextRow]);
 							nextRow++;
 						}
 						else
@@ -518,7 +539,7 @@ namespace MtFract
 						if (nextRow < rows)
 						{
 							bRow[lane] = nextRow;
-							bDci = bDci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+							bDci = bDci.WithElement(lane, dcis[nextRow]);
 							nextRow++;
 						}
 						else
@@ -534,7 +555,7 @@ namespace MtFract
 
 		/// <summary>One column, 4 pixels at a time with AVX2.</summary>
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
-		private static unsafe void Column256(ReferenceOrbit orbit, double dcr, int refRow, double stepY,
+		private static unsafe void Column256(ReferenceOrbit orbit, double dcr, ReadOnlySpan<double> dcis,
 			Span<int> counts, Span<byte> frac, int maxIter)
 		{
 			const int L = 4;
@@ -560,7 +581,7 @@ namespace MtFract
 				if (nextRow < rows)
 				{
 					laneRow[lane] = nextRow;
-					dci = dci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+					dci = dci.WithElement(lane, dcis[nextRow]);
 					active |= 1u << lane;
 					nextRow++;
 				}
@@ -615,7 +636,7 @@ namespace MtFract
 						if (nextRow < rows)
 						{
 							laneRow[lane] = nextRow;
-							dci = dci.WithElement(lane, RowDci(nextRow, refRow, stepY));
+							dci = dci.WithElement(lane, dcis[nextRow]);
 							nextRow++;
 						}
 						else
