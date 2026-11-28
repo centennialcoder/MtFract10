@@ -530,6 +530,12 @@ namespace MtFract
 				}
 			}
 
+			/// <summary>The next render recalculates every pixel (no copying from the previous picture).</summary>
+			public void ForceTotalRecalc()
+			{
+				forceTotalRecalc = true;
+			}
+
 			public void ResetPlotBoundary(MultiRect newComplexRect)
 			{
 				//forces reset of plot boundary

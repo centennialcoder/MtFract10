@@ -32,6 +32,12 @@ namespace MtFract
 		/// </summary>
 		public static int BenchRuns = 0;
 
+		/// <summary>Start at the whole set instead of the last rendered picture (MtFract.exe --fresh).</summary>
+		public static bool Fresh = false;
+
+		/// <summary>A fractal file to open at startup (MtFract.exe file.mtfract, or a PNG saved by MtFract, or an old .txt).</summary>
+		public static string OpenFile = null;
+
 		/// <summary>
 		/// The main entry point for the application.
 		/// </summary>
@@ -42,6 +48,10 @@ namespace MtFract
 			{
 				if (string.Equals(args[i], "--nogpu", StringComparison.OrdinalIgnoreCase))
 					MandelGpu.Disabled = true;
+				if (string.Equals(args[i], "--fresh", StringComparison.OrdinalIgnoreCase))
+					Fresh = true;
+				else if (!args[i].StartsWith("--") && System.IO.File.Exists(args[i]))
+					OpenFile = System.IO.Path.GetFullPath(args[i]);
 				if (string.Equals(args[i], "--bench", StringComparison.OrdinalIgnoreCase))
 				{
 					BenchRuns = 5;

@@ -130,6 +130,10 @@ namespace MtFract
 			private bool _seriesPauseRequested;					//stop after the frame being rendered is saved
 			private eZoomType _seriesResumeType = eZoomType.SeriesIn;	//series type Play starts
 
+			//settings.json (null in benchmark mode): preferences and the last rendered picture
+			private AppSettings _settings;
+			private bool _applying;		//applying a fractal file: menu handlers must not recolor or render
+
 			//Benchmark view 2: zoomed-in area near the main cardioid's neck (center -0.74993072836, 0.05946278310),
 			//same real-axis width as Mark's 3840x2016 view, height set for the 1920x1080 benchmark picture
 			private static readonly MultiRect BENCH_ZOOM_RECT = new MultiRect(
@@ -211,7 +215,7 @@ namespace MtFract
 						_params.ZoomVal = 1.0d;
 
 						//forms
-						_frmSeries = new frmSeries(_series);
+						_frmSeries = createSeriesForm();
 						_frmSeries.Hide();
 						_frmParams = new frmParameters(_params, this);
 						_frmParams.Hide();
@@ -290,7 +294,11 @@ namespace MtFract
 
 						Log.Info("Initial plot {0}x{1}, {2} iterations, {3} x{4}, SIMD {5}", picFractal.Width, picFractal.Height,
 							DEFAULT_ITERATIONS, DEFAULT_CYCLE_TYPE, DEFAULT_CYCLE_FACTOR, MandelSimd.Description);
-						_plot.CalcPlot(_recalcAll);
+						//the last rendered picture from settings.json, or the whole set
+						_settings = (Program.BenchRuns > 0) ? null : AppSettings.Load();
+						this.FormClosing += (s, ev) => { try { saveSettingsOnExit(); } catch (Exception ex) { cErrlog.Log(ex); } };
+						if (_settings == null || !restoreSettings())
+							_plot.CalcPlot(_recalcAll);
 						_recalcAll = false;
 
 						//Benchmark mode: the initial plot is the warm-up, then time Program.BenchRuns renders
@@ -661,7 +669,7 @@ namespace MtFract
 				#region File Menu
 				private void openToolStripMenuItem_Click(object sender, EventArgs e)
 				{
-					loadFractalDimensions();
+					openFractal();
 				}
 
 				private void openColorMapToolStripMenuItem_Click(object sender, EventArgs e)
@@ -677,7 +685,7 @@ namespace MtFract
 
 				private void saveFractalToolStripMenuItem_Click(object sender, EventArgs e)
 				{
-					saveFractalDimensions();
+					saveFractal();
 				}
 
 				private void copyToClipboardToolStripMenuItem_Click(object sender, EventArgs e)
@@ -753,9 +761,10 @@ namespace MtFract
 					if (_series == null) _series = new SeriesData();
 					if ((_frmSeries == null)||(_frmSeries.IsDisposed))
 					{
-						_frmSeries = new frmSeries();
+						_frmSeries = createSeriesForm();
 					}
 					
+					_series.AntiAlias = currentAa();
 					_frmSeries.RefreshData(_series);
 				}
 				#endregion //Zoom Menu
@@ -1137,34 +1146,35 @@ namespace MtFract
 		  //GUI ViewModel
 			private void setAA(bool aaOn)
 			{
-				//Set AA for myPlot, and Screen
-				if (aaOn)
-				{
-					//Anti-aliasing
-					btnAA.Image = toolStrip1.ImageList.Images[toolStrip1.ImageList.Images.IndexOfKey("AA")];
-				}
-				else
-				{
-					//no Anti-aliasing
-					btnAA.Image = toolStrip1.ImageList.Images[toolStrip1.ImageList.Images.IndexOfKey("notAA")];
-				}
-				//adaptive: extra samples only where neighboring colors differ (the plot stays at screen size,
-				//so _isAa and the old full 2x2 supersampled plot are no longer used)
-				if (_plot != null)
-				{
-					_plot.AdaptiveAa = aaOn;
-					_plot.Recolor();
-					Log.Info("Adaptive anti-aliasing: {0} ({1}x{1})", aaOn, _plot.AaSamples);
-				}
+				//AA button: on/off with the current sample count, applied to the picture right away
+				if (_plot == null) return;
+				setAaState(aaOn, _plot.AaSamples);
+				_plot.Recolor();
+				Log.Info("Adaptive anti-aliasing: {0} ({1}x{1})", aaOn, _plot.AaSamples);
+			}
+
+			/// <summary>
+			/// Sets anti-aliasing on/off and its N x N sample count: plot, AA button and Options menu (no recolor).
+			/// Adaptive: extra samples only where neighboring colors differ (the plot stays at screen size,
+			/// so _isAa and the old full 2x2 supersampled plot are no longer used).
+			/// </summary>
+			private void setAaState(bool aaOn, int samples)
+			{
+				_aaOn = aaOn;
+				btnAA.Image = toolStrip1.ImageList.Images[toolStrip1.ImageList.Images.IndexOfKey(aaOn ? "AA" : "notAA")];
+				if (_plot == null) return;
+				_plot.AaSamples = samples;		//clamped to 2-8
+				_plot.AdaptiveAa = aaOn;
+				if (_aaSamplesMenuItem != null)
+					foreach (ToolStripItem other in _aaSamplesMenuItem.DropDownItems)
+						if (other is ToolStripMenuItem mi) mi.Checked = (mi.Tag is int n && n == _plot.AaSamples);
 			}
 
 			private void aaSamplesMenuItem_Click(object sender, EventArgs e)
 			{
 				//Options > Anti-aliasing samples: N x N samples on refined pixels
 				if (_plot == null || !(sender is ToolStripMenuItem item) || !(item.Tag is int n)) return;
-				_plot.AaSamples = n;
-				foreach (ToolStripItem other in _aaSamplesMenuItem.DropDownItems)
-					if (other is ToolStripMenuItem mi) mi.Checked = ReferenceEquals(mi, item);
+				setAaState(_aaOn, n);
 				if (_aaOn)
 					_plot.Recolor();
 			}
@@ -1251,7 +1261,7 @@ namespace MtFract
 
 					//Save picture
 					System.Drawing.Imaging.ImageFormat format = _series.Format;
-					bmpScreen.Save(SaveName, format);
+					saveImage(SaveName, format);
 
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
@@ -1262,7 +1272,7 @@ namespace MtFract
 				try
 				{
 					Log.Info("Saving " + _series.NextSaveFile);
-					bmpScreen.Save(_series.NextSaveFile, _series.Format);
+					saveImage(_series.NextSaveFile, _series.Format);
 					Log.Info("{0} saved.", _series.NextSaveFile);
 					_series.IncrementSaveNum();
 				}
@@ -1272,182 +1282,604 @@ namespace MtFract
 				}
 			}
 
-			private void saveFractalDimensions()
+			#region Fractal files (.mtfract JSON), settings.json, export
+
+			private const string FRACTAL_FILTER =
+				"MtFract files (*.mtfract, *.png, *.txt)|*.mtfract;*.png;*.txt|MtFract fractal (*.mtfract)|*.mtfract|" +
+				"Pictures saved by MtFract (*.png)|*.png|Old MtFract files (*.txt)|*.txt|All files (*.*)|*.*";
+
+			private static string ColorMapsFolder => Path.Combine(AppContext.BaseDirectory, "ColorMaps");
+
+			/// <summary>Current anti-aliasing as 0 (off) or N for N x N.</summary>
+			private int currentAa() => _aaOn ? _plot.AaSamples : 0;
+
+			private static FractalFile.AntiAliasInfo aaInfo(int aa, int samplesWhenOff) =>
+				new FractalFile.AntiAliasInfo { Enabled = aa > 0, Samples = aa > 0 ? aa : samplesWhenOff };
+
+			/// <summary>
+			/// Everything needed to render the current picture again, and (optionally) the zoom series settings.
+			/// </summary>
+			private FractalFile buildFractalFile(bool includePicture, bool includeSeries)
 			{
-				SaveFileDialog saveDialog1 = new SaveFileDialog();
-				string sFilename;
-				StringBuilder sbOutput = new StringBuilder(80);
+				var f = new FractalFile();
+				if (includePicture)
+				{
+					Rectangle pr = _plot.PlotRect;
+					MultiRect r = _plot.ComplexRect;
+					//exact center (corner + half the size), with the width worked out the same way applyFractal does
+					//(the plot's own width can differ in the last bit), so saving and reopening never moves the view
+					double halfWidth = r.height * pr.Width / pr.Height / 2.0;
+					MultiPt center = new MultiPt(r.x0B + BigFloat.FromDouble(halfWidth), r.y0B - BigFloat.FromDouble(r.height / 2.0));
+					int digits = FractalFile.DigitsForView(r.height);
+					f.Picture = new FractalFile.PictureInfo { Width = pr.Width, Height = pr.Height };
+					f.View = new FractalFile.ViewInfo
+					{
+						CenterRe = FractalFile.ToPlain(center.xB, digits),
+						CenterIm = FractalFile.ToPlain(center.yB, digits),
+						Height = r.height,
+						Magnification = Plot.FormatMagnification(_plot.Magnification),
+					};
+					f.Render = new FractalFile.RenderInfo
+					{
+						MaxIterations = _plot.numIterations,
+						Precision = _plot.DataType.ToString(),
+						Gpu = _useGpuMenuItem.Checked,
+						Smooth = _smoothMenuItem.Checked,
+						AntiAlias = aaInfo(currentAa(), _plot.AaSamples),
+					};
+					string palette = FractalFile.ColorInfo.PaletteText(_colors.ColorMap);
+					f.Colors = new FractalFile.ColorInfo
+					{
+						Map = colorMapReference(_colors.ColorFile),
+						Cycling = _colors.CycleType.ToString(),
+						Factor = _colors.CycleFactor,
+						Start = _colors.CycleStart,
+						Palette = palette,
+					};
+				}
+				if (includeSeries)
+					f.ZoomSeries = seriesInfo(_series.ZoomType != eZoomType.Manual ? _series.ZoomType : _seriesResumeType, currentAa());
+				return f;
+			}
+
+			private FractalFile.ZoomSeriesInfo seriesInfo(eZoomType type, int aa)
+			{
+				int digits = Math.Min(400, Math.Max(FractalFile.DigitsForView(_plot.ComplexRect.height),
+					Math.Max(_series.ZoomCenter.xB.SignificantDigits, _series.ZoomCenter.yB.SignificantDigits) - 8));	//-8: not the parse's binary rounding tail
+				return new FractalFile.ZoomSeriesInfo
+				{
+					Type = type == eZoomType.SeriesOut ? "ZoomOut" : type == eZoomType.SeriesPan ? "Pan" : "ZoomIn",
+					Factor = _series.ZoomVal,
+					CenterRe = FractalFile.ToPlain(_series.ZoomCenter.xB, digits),
+					CenterIm = FractalFile.ToPlain(_series.ZoomCenter.yB, digits),
+					PanPixels = _series.PanPix,
+					Folder = _series.SavePath,
+					Prefix = _series.SavePrefix,
+					NextNumber = _series.NextSaveNum,
+					ImageFormat = (_series.Extension ?? ".png").TrimStart('.'),
+					AntiAlias = aaInfo(aa, _plot.AaSamples),
+				};
+			}
+
+			/// <summary>Just the file name for maps in the ColorMaps folder, otherwise the full path.</summary>
+			private static string colorMapReference(string file)
+			{
+				if (string.IsNullOrEmpty(file)) return null;
 				try
 				{
+					string dir = Path.GetDirectoryName(Path.GetFullPath(file));
+					if (string.Equals(dir?.TrimEnd('\\'), Path.GetFullPath(ColorMapsFolder).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+						return Path.GetFileName(file);
+				}
+				catch (Exception) { }
+				return file;
+			}
 
-					saveDialog1.Title = "Save Fractal Dimensions";
-					saveDialog1.Filter = "Fractal Files (*.txt)|*.txt";
-					DialogResult result = saveDialog1.ShowDialog();
-					if (result == System.Windows.Forms.DialogResult.OK)
+			private static string resolveColorMap(string map)
+			{
+				if (string.IsNullOrWhiteSpace(map)) return null;
+				if (Path.IsPathRooted(map) && File.Exists(map)) return map;
+				string inFolder = Path.Combine(ColorMapsFolder, Path.GetFileName(map));
+				return File.Exists(inFolder) ? inFolder : null;
+			}
+
+			/// <summary>
+			/// Applies a fractal file: picture size, render settings, colors, zoom series and view (any may be missing),
+			/// then renders it. Returns false if nothing was applied (a render is still running).
+			/// </summary>
+			private bool applyFractal(FractalFile f, bool interactive)
+			{
+				if (_plot.RenderStatus == eRenderStatus.Render_InProgress)
+				{
+					if (interactive)
+						MessageBox.Show(this, "Please wait for the current render to finish (or stop it with Calculate > Stop).",
+							"MtFract", MessageBoxButtons.OK, MessageBoxIcon.Information);
+					return false;
+				}
+
+				_applying = true;
+				try
+				{
+					//picture size first: the view's width follows from it
+					if (f.Picture != null && f.Picture.Width >= 16 && f.Picture.Height >= 16)
+						setPictureSize(f.Picture.Width, f.Picture.Height);
+
+					if (f.Render != null)
 					{
-						//create output string
-						sbOutput.AppendLine(this.Width.ToString());
-						sbOutput.AppendLine(this.Height.ToString());
-						MultiPt topLeft = new MultiPt(0.0, 0.0);
-						MultiPt bottomRight = new MultiPt((double)_plot.PlotRect.Width, (double)_plot.PlotRect.Height);
-						//coordinates with as many digits as the view needs (at least 28, like the old decimal format)
-						int digits = Math.Max(28, MultiRect.DigitsFor(_plot.ComplexRect.width));
-						//left = x
-						sbOutput.AppendLine(_plot.ComplexPt(topLeft).xB.ToString(digits));
-						//top = y
-						sbOutput.AppendLine(_plot.ComplexPt(topLeft).yB.ToString(digits));
-						//right
-						sbOutput.AppendLine(_plot.ComplexPt(bottomRight).xB.ToString(digits));
-						//bottom
-						sbOutput.AppendLine(_plot.ComplexPt(bottomRight).yB.ToString(digits));
-						
-						//Series Data
-						sbOutput.AppendLine(_series.SavePath);
-						sbOutput.AppendLine(_series.SavePrefix);
-						sbOutput.AppendLine(_series.Extension);
-						sbOutput.AppendLine(_series.NextSaveNum.ToString());
-						sbOutput.AppendLine(_series.ZoomVal.ToString());
-						sbOutput.AppendLine(_series.ZoomCenter.xB.ToString(digits));
-						sbOutput.AppendLine(_series.ZoomCenter.yB.ToString(digits));
+						if (f.Render.MaxIterations > 0)
+							setIterations(f.Render.MaxIterations);
+						if (Enum.TryParse(f.Render.Precision, true, out eDataType dt) &&
+							(dt == eDataType.Double || dt == eDataType.Perturbation))
+							setDataType(dt);
+						if (_useGpuMenuItem.Enabled)
+							_useGpuMenuItem.Checked = f.Render.Gpu;
+						_smoothMenuItem.Checked = f.Render.Smooth;
+						_plot.Smooth = f.Render.Smooth;
+						if (f.Render.AntiAlias != null)
+							setAaState(f.Render.AntiAlias.Enabled, f.Render.AntiAlias.Samples);
+					}
 
-						//write data 
-						sFilename = saveDialog1.FileName;
-						using (StreamWriter outfile = new StreamWriter(sFilename))
+					if (f.Colors != null)
+						applyColors(f.Colors);
+
+					if (f.ZoomSeries != null)
+					{
+						applyZoomSeries(f.ZoomSeries);
+						//a zoom-only file carries the anti-aliasing for the series
+						if (f.Render == null && f.ZoomSeries.AntiAlias != null)
+							setAaState(f.ZoomSeries.AntiAlias.Enabled, f.ZoomSeries.AntiAlias.Samples);
+					}
+
+					if (f.View != null &&
+						BigFloat.TryParseCulture(f.View.CenterRe, out BigFloat cRe) &&
+						BigFloat.TryParseCulture(f.View.CenterIm, out BigFloat cIm) &&
+						f.View.Height > 0 && !double.IsInfinity(f.View.Height))
+					{
+						Rectangle pr = _plot.PlotRect;
+						double height = f.View.Height;
+						double width = height * pr.Width / pr.Height;
+						MultiRect rect = new MultiRect();
+						rect.x0B = cRe - BigFloat.FromDouble(width / 2.0);
+						rect.y0B = cIm + BigFloat.FromDouble(height / 2.0);
+						rect.width = width;
+						rect.height = height;
+
+						//an old file without render settings: a view deeper than double can show needs perturbation
+						double size = Math.Max(Math.Abs(cRe.ToDouble()), Math.Abs(cIm.ToDouble()));
+						if (f.Render == null && _plot.DataType != eDataType.Perturbation && height < 1e-13 * Math.Max(size, 1e-300))
 						{
-							outfile.Write(sbOutput.ToString());
+							Log.Info("Deep view: switching to Perturbation");
+							setDataType(eDataType.Perturbation);
 						}
 
+						Log.Info("Opening view: center ({0}, {1}), height {2}, {3}x{4}", f.View.CenterRe, f.View.CenterIm,
+							height, pr.Width, pr.Height);
+						resetPanRect();
+						_move = new Point(0, 0);
+						_plot.ForceTotalRecalc();
+						_plot.ResetPlotBoundary(rect);		//starts the render
+						_recalcAll = false;
+					}
+					else if (f.Render != null || f.Picture != null)
+					{
+						//new settings for the same view
+						_recalcAll = true;
+						RenderNextPlot();
+					}
+					else
+					{
+						//colors or anti-aliasing only
+						_plot.Recolor();
+					}
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+				finally { _applying = false; }
+				updateTitle();
+				return true;
+			}
+
+			/// <summary>Sets the picture size (rounded down to even, shrunk to fit the screen) by sizing the window.</summary>
+			private void setPictureSize(int width, int height)
+			{
+				width &= ~1;
+				height &= ~1;
+				int picTop = picFractal.Top;
+				if (this.WindowState != FormWindowState.Normal)
+					this.WindowState = FormWindowState.Normal;
+				fitPlotToScreen(picTop, ref width, ref height);
+				if (picFractal.Width == width && picFractal.Height == height) return;
+				this.ClientSize = new Size(width, picTop + height);		//frmMain_Resize sizes the picture and the plot
+				keepOnScreen();
+			}
+
+			/// <summary>Moves the window back onto its screen if part of it is off the working area.</summary>
+			private void keepOnScreen()
+			{
+				Rectangle work = Screen.FromControl(this).WorkingArea;
+				int x = Math.Max(work.Left, Math.Min(this.Left, work.Right - this.Width));
+				int y = Math.Max(work.Top, Math.Min(this.Top, work.Bottom - this.Height));
+				if (x != this.Left || y != this.Top)
+					this.Location = new Point(x, y);
+			}
+
+			/// <summary>Selects the iteration limit (the toolbar list has powers of 4; other values are used exactly).</summary>
+			private void setIterations(int maxIter)
+			{
+				int best = 0;
+				long bestDiff = long.MaxValue;
+				for (int i = 0; i < cboDepth.Items.Count; i++)
+				{
+					long d = Math.Abs((long)Math.Pow(4.0, MIN_DEPTH_EXP + i) - maxIter);
+					if (d < bestDiff) { bestDiff = d; best = i; }
+				}
+				cboDepth.SelectedIndex = best;
+				_params.NextMaxIter = maxIter;
+				_params.NumIter = maxIter;
+				_plot.numIterations = maxIter;
+			}
+
+			private void applyColors(FractalFile.ColorInfo c)
+			{
+				string map = resolveColorMap(c.Map);
+				if (map != null)
+				{
+					_colors.ColorFile = map;
+					_colors.LoadColorMap(map);
+				}
+
+				//the stored palette wins (the map file may have been edited since)
+				Color[] pal = c.PaletteColors();
+				if (pal != null)
+				{
+					bool ok = true;
+					bool same = _colors.ColorMap != null && _colors.ColorMap.Length == pal.Length;
+					for (int i = 0; same && i < pal.Length; i++)
+						same = _colors.ColorMap[i].ToArgb() == pal[i].ToArgb();
+					if (ok && !same)
+					{
+						_colors.ColorMap = pal;
+						if (map == null) Log.Info("Color map {0} not found: using the colors stored in the file", c.Map);
+					}
+				}
+
+				if (Enum.TryParse(c.Cycling, true, out Coloring.eCycleType ct))
+					_colors.CycleType = ct;
+				if (c.Factor > 0)
+					_colors.CycleFactor = c.Factor;
+				if (c.Start >= 1)
+					_colors.CycleStart = c.Start;
+
+				if (_frmColorMap != null && !_frmColorMap.IsDisposed)
+					_frmColorMap.RefreshFromColoring();
+			}
+
+			/// <summary>Copies zoom series settings into _series (the series is not started).</summary>
+			private eZoomType applyZoomSeries(FractalFile.ZoomSeriesInfo z)
+			{
+				eZoomType type = string.Equals(z.Type, "ZoomOut", StringComparison.OrdinalIgnoreCase) ? eZoomType.SeriesOut :
+								 string.Equals(z.Type, "Pan", StringComparison.OrdinalIgnoreCase) ? eZoomType.SeriesPan :
+								 eZoomType.SeriesIn;
+				_seriesResumeType = type;
+				if (z.Factor > 0) _series.ZoomVal = z.Factor;
+				if (BigFloat.TryParseCulture(z.CenterRe, out BigFloat x) && BigFloat.TryParseCulture(z.CenterIm, out BigFloat y))
+					_series.ZoomCenter = new MultiPt(x, y);
+				if (z.PanPixels >= 0) _series.PanPix = z.PanPixels;
+				if (!string.IsNullOrWhiteSpace(z.Folder)) _series.SavePath = z.Folder;
+				if (z.Prefix != null) _series.SavePrefix = z.Prefix;
+				if (z.NextNumber >= 0) _series.NextSaveNum = z.NextNumber;
+				if (!string.IsNullOrWhiteSpace(z.ImageFormat)) _series.Extension = "." + z.ImageFormat.TrimStart('.');
+				if (z.AntiAlias != null) _series.AntiAlias = z.AntiAlias.Enabled ? z.AntiAlias.Samples : 0;
+				lblFileName.Text = _series.NextSaveFileShort;
+				updateSeriesButton();
+				return type;
+			}
+
+			/// <summary>Reads a file: .mtfract JSON, a PNG saved by MtFract, or the old .txt format. Shows a message on failure.</summary>
+			private FractalFile readFractalFile(string path, IWin32Window owner)
+			{
+				try
+				{
+					FractalFile f = FractalFile.TryLoad(path) ?? readOldTxt(path);
+					if (f == null)
+						MessageBox.Show(owner, "This is not an MtFract file:\r\n" + path, "MtFract", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+					return f;
+				}
+				catch (Exception ex) when (ex is FormatException || ex is IOException || ex is UnauthorizedAccessException)
+				{
+					MessageBox.Show(owner, ex.Message + "\r\n" + path, "MtFract", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+					return null;
+				}
+			}
+
+			/// <summary>
+			/// The old text format: window width and height, left, top, right, bottom, then (optionally) the series
+			/// folder, prefix, extension, next number, zoom factor and center. Returns null if it isn't one.
+			/// </summary>
+			private FractalFile readOldTxt(string path)
+			{
+				string[] lines = File.ReadAllLines(path);
+				if (lines.Length < 6) return null;
+				if (!int.TryParse(lines[0], out int wd) || wd <= 0 || !int.TryParse(lines[1], out int ht) || ht <= 0) return null;
+				if (!BigFloat.TryParseCulture(lines[2], out BigFloat left) || !BigFloat.TryParseCulture(lines[3], out BigFloat top) ||
+					!BigFloat.TryParseCulture(lines[4], out BigFloat right) || !BigFloat.TryParseCulture(lines[5], out BigFloat bottom))
+					return null;
+
+				var f = new FractalFile();
+				//the old file has the window size: take off the border, title bar and toolbar
+				Size frame = this.Size - this.ClientSize;
+				f.Picture = new FractalFile.PictureInfo
+				{
+					Width = Math.Max(16, wd - frame.Width),
+					Height = Math.Max(16, ht - frame.Height - picFractal.Top),
+				};
+				BigFloat half = BigFloat.FromDouble(0.5);
+				BigFloat cRe = (left + right) * half;
+				BigFloat cIm = (top + bottom) * half;
+				double height = (top - bottom).ToDouble();
+				int digits = FractalFile.DigitsForView(height);
+				f.View = new FractalFile.ViewInfo
+				{
+					CenterRe = FractalFile.ToPlain(cRe, digits),
+					CenterIm = FractalFile.ToPlain(cIm, digits),
+					Height = height,
+				};
+
+				if (lines.Length >= 13)
+				{
+					var z = new FractalFile.ZoomSeriesInfo { Type = "ZoomIn", Folder = lines[6], Prefix = lines[7], ImageFormat = lines[8] };
+					if (int.TryParse(lines[9], out int next)) z.NextNumber = next;
+					if (double.TryParse(lines[10], out double zoom)) z.Factor = zoom;
+					z.CenterRe = lines[11];
+					z.CenterIm = lines[12];
+					f.ZoomSeries = z;
+				}
+				Log.Info("Read old-format fractal file " + path);
+				return f;
+			}
+
+			private void saveFractal()
+			{
+				try
+				{
+					using (var dlg = new SaveFileDialog())
+					{
+						dlg.Title = "Save Fractal";
+						dlg.Filter = "MtFract fractal (*.mtfract)|*.mtfract";
+						dlg.DefaultExt = "mtfract";
+						dlg.AddExtension = true;
+						if (_settings?.FractalFolder != null) dlg.InitialDirectory = _settings.FractalFolder;
+						if (dlg.ShowDialog(this) != DialogResult.OK) return;
+						buildFractalFile(true, true).Save(dlg.FileName);
+						rememberFolder(dlg.FileName);
+						Log.Info("Saved fractal " + dlg.FileName);
 					}
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}
 
-			private void loadFractalDimensions()
+			private void openFractal()
 			{
-				//loads size and fractal dimensions from previous save file
-				OpenFileDialog openDialog;
-				int wd, ht;
-				BigFloat top, left, bottom, right;
-				string sLine;
-
 				try
 				{
 					if (_plot.RenderStatus == eRenderStatus.Render_InProgress)
 						return; //don't interrupt current render
 
-					openDialog = new OpenFileDialog();
-					openDialog.Title = "Open Fractal Data";
-					openDialog.Filter = "Fractal Files (*.txt)|*.txt|All Files (*.*)|*.*";
-					if (openDialog.ShowDialog() == System.Windows.Forms.DialogResult.OK)
-					{   //user selected file to open
-						using (StreamReader sr = new StreamReader(openDialog.FileName))
-						{
-							//width
-							sLine = sr.ReadLine();
-							int.TryParse(sLine, out wd);
-							if (wd <= 0) return;
-
-							//height
-							sLine = sr.ReadLine();
-							int.TryParse(sLine, out ht);
-							if (ht <= 0) return;
-
-							//coordinates: any number of digits; the old -0.000000000000000000000000000e000 format still reads
-
-							//left
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							if (!BigFloat.TryParseCulture(sLine, out left)) return;
-
-							//top
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							if (!BigFloat.TryParseCulture(sLine, out top)) return;
-
-							//right
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							if (!BigFloat.TryParseCulture(sLine, out right)) return;
-
-							//bottom
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							if (!BigFloat.TryParseCulture(sLine, out bottom)) return;
-
-							//Set frmMain dimensions
-							Log.Info(string.Format("Setting frmMain to ({0},{1})", wd, ht));
-							this.Size = new Size(wd, ht);
-							_plot.ResetPlotSize(picFractal.Width, picFractal.Height);
-
-							//Set bounds of plot (corner in arbitrary precision, size in double)
-							double width = (right - left).ToDouble();
-							double height = (top - bottom).ToDouble();
-							Log.Info(string.Format("Setting Complex Boundary to TopLeft = ({0},{1}), Size({2},{3})",
-								left, top, width, height));
-							MultiRect newBoundary = new MultiRect();
-							newBoundary.x0B = left;
-							newBoundary.y0B = top;
-							newBoundary.width = width;
-							newBoundary.height = height;
-
-							//a view deeper than double or decimal can show needs perturbation
-							double size = Math.Max(Math.Abs(left.ToDouble()), Math.Abs(top.ToDouble()));
-							if (_plot.DataType != eDataType.Perturbation &&
-								Math.Abs(width) < 1e-13 * size)
-							{
-								Log.Info("Deep view: switching to Perturbation");
-								setDataType(eDataType.Perturbation);
-							}
-							_plot.ResetPlotBoundary(newBoundary);
-
-							//Series Data
-							//SavePath
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							_series.SavePath = sLine;
-
-							//SavePrefix
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							_series.SavePrefix = sLine;
-
-							//Extension
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							_series.Extension = sLine;
-
-							//NextSaveNum
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							int nextNum;
-							int.TryParse(sLine, out nextNum);
-							_series.NextSaveNum = nextNum;
-
-							//ZoomVal
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							double zoom;
-							double.TryParse(sLine, out zoom);
-							_series.ZoomVal = zoom;
-
-							//ZoomCenter.xD
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							if (BigFloat.TryParseCulture(sLine, out BigFloat x))
-								_series.ZoomCenter.xB = x;
-
-							//ZoomCenter.yD
-							sLine = sr.ReadLine();
-							if (sLine == null) return;
-							if (BigFloat.TryParseCulture(sLine, out BigFloat y))
-								_series.ZoomCenter.yB = y;
-
-						}
+					using (var dlg = new OpenFileDialog())
+					{
+						dlg.Title = "Open Fractal";
+						dlg.Filter = FRACTAL_FILTER;
+						if (_settings?.FractalFolder != null) dlg.InitialDirectory = _settings.FractalFolder;
+						if (dlg.ShowDialog(this) != DialogResult.OK) return;
+						FractalFile f = readFractalFile(dlg.FileName, this);
+						if (f == null) return;
+						rememberFolder(dlg.FileName);
+						applyFractal(f, true);
+						if (_frmSeries != null && !_frmSeries.IsDisposed && _frmSeries.Visible)
+							_frmSeries.RefreshData(_series);
 					}
-
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}
+
+			private void rememberFolder(string file)
+			{
+				if (_settings == null) return;
+				_settings.FractalFolder = Path.GetDirectoryName(file);
+				_settings.Save();
+			}
+
+			//Save Zoom Series form: Save... and Load... (zoom settings only)
+			private void frmSeries_SaveRequested(object sender, EventArgs e)
+			{
+				try
+				{
+					eZoomType type = _frmSeries.SelectedZoomType;
+					if (type == eZoomType.Manual) type = _seriesResumeType;
+					using (var dlg = new SaveFileDialog())
+					{
+						dlg.Title = "Save Zoom Series Settings";
+						dlg.Filter = "MtFract zoom settings (*.mtfract)|*.mtfract";
+						dlg.DefaultExt = "mtfract";
+						dlg.AddExtension = true;
+						dlg.FileName = "Zoom" + FractalFile.EXTENSION;
+						if (_settings?.FractalFolder != null) dlg.InitialDirectory = _settings.FractalFolder;
+						if (dlg.ShowDialog(_frmSeries) != DialogResult.OK) return;
+						new FractalFile { ZoomSeries = seriesInfo(type, _series.AntiAlias) }.Save(dlg.FileName);
+						rememberFolder(dlg.FileName);
+						Log.Info("Saved zoom series settings " + dlg.FileName);
+					}
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			private void frmSeries_LoadRequested(object sender, EventArgs e)
+			{
+				try
+				{
+					using (var dlg = new OpenFileDialog())
+					{
+						dlg.Title = "Load Zoom Series Settings";
+						dlg.Filter = FRACTAL_FILTER;
+						if (_settings?.FractalFolder != null) dlg.InitialDirectory = _settings.FractalFolder;
+						if (dlg.ShowDialog(_frmSeries) != DialogResult.OK) return;
+						FractalFile f = readFractalFile(dlg.FileName, _frmSeries);
+						if (f == null) return;
+						if (f.ZoomSeries == null)
+						{
+							MessageBox.Show(_frmSeries, "This file has no zoom series settings.", "MtFract", MessageBoxButtons.OK, MessageBoxIcon.Information);
+							return;
+						}
+						rememberFolder(dlg.FileName);
+						eZoomType type = applyZoomSeries(f.ZoomSeries);
+						_frmSeries.RefreshData(_series, type);		//applied (and the series started) by OK
+					}
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			private void frmSeries_Applied(object sender, EventArgs e)
+			{
+				//OK: the form changed the series data; anti-aliasing belongs to the main window
+				if (_series.ZoomType != eZoomType.Manual)
+					_seriesResumeType = _series.ZoomType;
+				int aa = _series.AntiAlias;
+				if (aa != currentAa())
+				{
+					setAaState(aa > 0, aa > 0 ? aa : _plot.AaSamples);
+					_plot.Recolor();
+				}
+				lblFileName.Text = _series.NextSaveFileShort;
+				updateSeriesButton();
+			}
+
+			private frmSeries createSeriesForm()
+			{
+				var form = new frmSeries(_series);
+				form.Applied += frmSeries_Applied;
+				form.SaveRequested += frmSeries_SaveRequested;
+				form.LoadRequested += frmSeries_LoadRequested;
+				return form;
+			}
+
+			//File > Export
+			private void exportKfrToolStripMenuItem_Click(object sender, EventArgs e)
+			{
+				try
+				{
+					FractalFile f = buildFractalFile(true, false);
+					string text = FractalExport.ToKfr(f.View.CenterRe, f.View.CenterIm, f.View.Height, _plot.numIterations,
+						_colors.ColorMap, _smoothMenuItem.Checked);
+					exportText("Export Kalle's Fraktaler location", "Kalle's Fraktaler location (*.kfr)|*.kfr", "kfr", _ => text);
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			private void exportParToolStripMenuItem_Click(object sender, EventArgs e)
+			{
+				try
+				{
+					MultiRect r = _plot.ComplexRect;
+					int digits = FractalFile.DigitsForView(r.height);
+					string left = FractalFile.ToPlain(r.x0B, digits);
+					string right = FractalFile.ToPlain(r.x0B + BigFloat.FromDouble(r.width), digits);
+					string top = FractalFile.ToPlain(r.y0B, digits);
+					string bottom = FractalFile.ToPlain(r.y0B - BigFloat.FromDouble(r.height), digits);
+					string comment = "MtFract, zoom " + Plot.FormatMagnification(_plot.Magnification);
+					exportText("Export Fractint parameters", "Fractint parameter file (*.par)|*.par", "par",
+						file => FractalExport.ToPar(FractalExport.ParEntryName(file), left, right, bottom, top,
+							_plot.numIterations, _colors.ColorMap, comment));
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			private void exportText(string title, string filter, string ext, Func<string, string> makeText)
+			{
+				using (var dlg = new SaveFileDialog())
+				{
+					dlg.Title = title;
+					dlg.Filter = filter;
+					dlg.DefaultExt = ext;
+					dlg.AddExtension = true;
+					if (_settings?.FractalFolder != null) dlg.InitialDirectory = _settings.FractalFolder;
+					if (dlg.ShowDialog(this) != DialogResult.OK) return;
+					File.WriteAllText(dlg.FileName, makeText(dlg.FileName), new UTF8Encoding(false));
+					rememberFolder(dlg.FileName);
+					Log.Info("Exported " + dlg.FileName);
+				}
+			}
+
+			/// <summary>Saves an image; PNGs also get this picture's MtFract data, so File > Open Fractal can reopen them.</summary>
+			private void saveImage(string path, System.Drawing.Imaging.ImageFormat format)
+			{
+				string dir = Path.GetDirectoryName(path);
+				if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+				if (format.Equals(System.Drawing.Imaging.ImageFormat.Png))
+					PngText.SaveWithText(bmpScreen, path, PngText.KEYWORD, buildFractalFile(true, false).ToJson());
+				else
+					bmpScreen.Save(path, format);
+			}
+
+			/// <summary>After each finished render: remember it in settings.json (restored on the next start).</summary>
+			private void saveLastRender()
+			{
+				if (_settings == null) return;
+				try
+				{
+					_settings.LastFractal = buildFractalFile(true, true);
+					_settings.Save();
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			/// <summary>On startup: window position, then the last rendered picture (unless --fresh). True if it was restored.</summary>
+			private bool restoreSettings()
+			{
+				if (_settings.WindowX.HasValue && _settings.WindowY.HasValue)
+				{
+					var pos = new Point(_settings.WindowX.Value, _settings.WindowY.Value);
+					//only if the title bar would be on a screen (monitors change)
+					foreach (Screen s in Screen.AllScreens)
+					{
+						if (s.WorkingArea.Contains(new Point(pos.X + 40, pos.Y + 10)))
+						{
+							this.Location = pos;
+							break;
+						}
+					}
+				}
+				//a file named on the command line (e.g. double-clicked) comes before the last render
+				if (Program.OpenFile != null)
+				{
+					Log.Info("Opening " + Program.OpenFile);
+					FractalFile opened = readFractalFile(Program.OpenFile, this);
+					if (opened != null)
+					{
+						bool applied = applyFractal(opened, false);
+						keepOnScreen();
+						//a zoom-only file renders nothing itself: the caller renders the default view
+						return applied && (opened.View != null || opened.Render != null || opened.Picture != null);
+					}
+				}
+				if (Program.Fresh || _settings.LastFractal == null) return false;
+				Log.Info("Restoring the last rendered picture from " + AppSettings.FilePath);
+				bool ok = applyFractal(_settings.LastFractal, false);
+				keepOnScreen();
+				return ok;
+			}
+
+			private void saveSettingsOnExit()
+			{
+				if (_settings == null) return;
+				Rectangle b = (this.WindowState == FormWindowState.Normal) ? this.Bounds : this.RestoreBounds;
+				_settings.WindowX = b.X;
+				_settings.WindowY = b.Y;
+				//the series settings may have changed since the last render
+				if (_settings.LastFractal != null && _plot != null)
+					_settings.LastFractal.ZoomSeries = seriesInfo(_series.ZoomType != eZoomType.Manual ? _series.ZoomType : _seriesResumeType, currentAa());
+				_settings.Save();
+			}
+
+			#endregion
 
 			//Benchmark
 			private void benchTimer_Tick(object sender, EventArgs e)
@@ -1579,6 +2011,7 @@ namespace MtFract
 				if (_plot == null) return;
 				bool on = _smoothMenuItem.Checked;
 				_plot.Smooth = on;
+				if (_applying) return;		//a fractal file is being applied: it renders afterwards
 				Log.Info("Smooth coloring: {0}", on);
 				if (!on || _plot.HasFractions)
 				{
@@ -1651,6 +2084,9 @@ namespace MtFract
 					Log.Info("Render took {0} ({1:0} ms)", lblRenderTime.Text, _plot.LastRenderTime.TotalMilliseconds);
 					_benchResultReady = true;
 					lblFileName.Text = _series.NextSaveFileShort;
+
+					//remember this picture for the next start (settings.json)
+					saveLastRender();
 
 					//save file if we are rendering Series
 					if (_series.ZoomType != eZoomType.Manual)

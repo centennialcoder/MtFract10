@@ -56,8 +56,19 @@
             this.pnlPicType = new System.Windows.Forms.Panel();
             this.optBmp = new System.Windows.Forms.RadioButton();
             this.optPng = new System.Windows.Forms.RadioButton();
+            this.grpAA = new System.Windows.Forms.GroupBox();
+            this.optAaOff = new System.Windows.Forms.RadioButton();
+            this.optAa2 = new System.Windows.Forms.RadioButton();
+            this.optAa3 = new System.Windows.Forms.RadioButton();
+            this.optAa4 = new System.Windows.Forms.RadioButton();
+            this.optAa6 = new System.Windows.Forms.RadioButton();
+            this.optAa8 = new System.Windows.Forms.RadioButton();
+            this.cmdSaveZoom = new System.Windows.Forms.Button();
+            this.cmdLoadZoom = new System.Windows.Forms.Button();
+            this.lblImageFormat = new System.Windows.Forms.Label();
             this.pnlZoomType.SuspendLayout();
             this.pnlPicType.SuspendLayout();
+            this.grpAA.SuspendLayout();
             this.SuspendLayout();
             // 
             // txtZoomValue
@@ -117,7 +128,7 @@
             this.Label2.Name = "Label2";
             this.Label2.Size = new System.Drawing.Size(193, 13);
             this.Label2.TabIndex = 26;
-            this.Label2.Text = "Mandelbrot files will be save in this path";
+            this.Label2.Text = "Image files will be saved in this folder";
             // 
             // txtFilePath
             // 
@@ -150,11 +161,11 @@
             this.Label1.Name = "Label1";
             this.Label1.Size = new System.Drawing.Size(161, 16);
             this.Label1.TabIndex = 21;
-            this.Label1.Text = "Save a Series of bmp.";
+            this.Label1.Text = "Save Zoom Series";
             // 
             // cmdCancel
             // 
-            this.cmdCancel.Location = new System.Drawing.Point(134, 329);
+            this.cmdCancel.Location = new System.Drawing.Point(134, 381);
             this.cmdCancel.Name = "cmdCancel";
             this.cmdCancel.Size = new System.Drawing.Size(77, 27);
             this.cmdCancel.TabIndex = 19;
@@ -164,7 +175,7 @@
             // 
             // cmdOK
             // 
-            this.cmdOK.Location = new System.Drawing.Point(217, 329);
+            this.cmdOK.Location = new System.Drawing.Point(217, 381);
             this.cmdOK.Name = "cmdOK";
             this.cmdOK.Size = new System.Drawing.Size(77, 27);
             this.cmdOK.TabIndex = 18;
@@ -316,12 +327,127 @@
             this.optPng.TabStop = true;
             this.optPng.Text = "png";
             this.optPng.UseVisualStyleBackColor = true;
-            // 
+            //
+            // lblImageFormat
+            //
+            this.lblImageFormat.AutoSize = true;
+            this.lblImageFormat.Location = new System.Drawing.Point(71, 285);
+            this.lblImageFormat.Name = "lblImageFormat";
+            this.lblImageFormat.Size = new System.Drawing.Size(39, 13);
+            this.lblImageFormat.TabIndex = 48;
+            this.lblImageFormat.Text = "Format";
+            //
+            // grpAA
+            //
+            this.grpAA.Controls.Add(this.optAaOff);
+            this.grpAA.Controls.Add(this.optAa2);
+            this.grpAA.Controls.Add(this.optAa3);
+            this.grpAA.Controls.Add(this.optAa4);
+            this.grpAA.Controls.Add(this.optAa6);
+            this.grpAA.Controls.Add(this.optAa8);
+            this.grpAA.Location = new System.Drawing.Point(7, 327);
+            this.grpAA.Name = "grpAA";
+            this.grpAA.Size = new System.Drawing.Size(287, 44);
+            this.grpAA.TabIndex = 49;
+            this.grpAA.TabStop = false;
+            this.grpAA.Text = "Anti-aliasing (samples on edge pixels)";
+            //
+            // optAaOff
+            //
+            this.optAaOff.AutoSize = true;
+            this.optAaOff.Location = new System.Drawing.Point(8, 19);
+            this.optAaOff.Name = "optAaOff";
+            this.optAaOff.Size = new System.Drawing.Size(39, 17);
+            this.optAaOff.TabIndex = 0;
+            this.optAaOff.TabStop = true;
+            this.optAaOff.Tag = "0";
+            this.optAaOff.Text = "Off";
+            this.optAaOff.UseVisualStyleBackColor = true;
+            //
+            // optAa2
+            //
+            this.optAa2.AutoSize = true;
+            this.optAa2.Location = new System.Drawing.Point(52, 19);
+            this.optAa2.Name = "optAa2";
+            this.optAa2.Size = new System.Drawing.Size(42, 17);
+            this.optAa2.TabIndex = 1;
+            this.optAa2.Tag = "2";
+            this.optAa2.Text = "2x2";
+            this.optAa2.UseVisualStyleBackColor = true;
+            //
+            // optAa3
+            //
+            this.optAa3.AutoSize = true;
+            this.optAa3.Location = new System.Drawing.Point(98, 19);
+            this.optAa3.Name = "optAa3";
+            this.optAa3.Size = new System.Drawing.Size(42, 17);
+            this.optAa3.TabIndex = 2;
+            this.optAa3.Tag = "3";
+            this.optAa3.Text = "3x3";
+            this.optAa3.UseVisualStyleBackColor = true;
+            //
+            // optAa4
+            //
+            this.optAa4.AutoSize = true;
+            this.optAa4.Location = new System.Drawing.Point(144, 19);
+            this.optAa4.Name = "optAa4";
+            this.optAa4.Size = new System.Drawing.Size(42, 17);
+            this.optAa4.TabIndex = 3;
+            this.optAa4.Tag = "4";
+            this.optAa4.Text = "4x4";
+            this.optAa4.UseVisualStyleBackColor = true;
+            //
+            // optAa6
+            //
+            this.optAa6.AutoSize = true;
+            this.optAa6.Location = new System.Drawing.Point(190, 19);
+            this.optAa6.Name = "optAa6";
+            this.optAa6.Size = new System.Drawing.Size(42, 17);
+            this.optAa6.TabIndex = 4;
+            this.optAa6.Tag = "6";
+            this.optAa6.Text = "6x6";
+            this.optAa6.UseVisualStyleBackColor = true;
+            //
+            // optAa8
+            //
+            this.optAa8.AutoSize = true;
+            this.optAa8.Location = new System.Drawing.Point(236, 19);
+            this.optAa8.Name = "optAa8";
+            this.optAa8.Size = new System.Drawing.Size(42, 17);
+            this.optAa8.TabIndex = 5;
+            this.optAa8.Tag = "8";
+            this.optAa8.Text = "8x8";
+            this.optAa8.UseVisualStyleBackColor = true;
+            //
+            // cmdSaveZoom
+            //
+            this.cmdSaveZoom.Location = new System.Drawing.Point(7, 381);
+            this.cmdSaveZoom.Name = "cmdSaveZoom";
+            this.cmdSaveZoom.Size = new System.Drawing.Size(58, 27);
+            this.cmdSaveZoom.TabIndex = 50;
+            this.cmdSaveZoom.Text = "Save...";
+            this.cmdSaveZoom.UseVisualStyleBackColor = true;
+            this.cmdSaveZoom.Click += new System.EventHandler(this.cmdSaveZoom_Click);
+            //
+            // cmdLoadZoom
+            //
+            this.cmdLoadZoom.Location = new System.Drawing.Point(69, 381);
+            this.cmdLoadZoom.Name = "cmdLoadZoom";
+            this.cmdLoadZoom.Size = new System.Drawing.Size(58, 27);
+            this.cmdLoadZoom.TabIndex = 51;
+            this.cmdLoadZoom.Text = "Load...";
+            this.cmdLoadZoom.UseVisualStyleBackColor = true;
+            this.cmdLoadZoom.Click += new System.EventHandler(this.cmdLoadZoom_Click);
+            //
             // frmSeries
-            // 
+            //
             this.AutoScaleDimensions = new System.Drawing.SizeF(6F, 13F);
             this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font;
-            this.ClientSize = new System.Drawing.Size(294, 358);
+            this.ClientSize = new System.Drawing.Size(300, 414);
+            this.Controls.Add(this.lblImageFormat);
+            this.Controls.Add(this.cmdLoadZoom);
+            this.Controls.Add(this.cmdSaveZoom);
+            this.Controls.Add(this.grpAA);
             this.Controls.Add(this.pnlPicType);
             this.Controls.Add(this.Label6);
             this.Controls.Add(this.Label5);
@@ -345,11 +471,13 @@
             this.Controls.Add(this.cmdOK);
             this.Icon = ((System.Drawing.Icon)(resources.GetObject("$this.Icon")));
             this.Name = "frmSeries";
-            this.Text = "Render a Series";
+            this.Text = "Save Zoom Series";
             this.pnlZoomType.ResumeLayout(false);
             this.pnlZoomType.PerformLayout();
             this.pnlPicType.ResumeLayout(false);
             this.pnlPicType.PerformLayout();
+            this.grpAA.ResumeLayout(false);
+            this.grpAA.PerformLayout();
             this.ResumeLayout(false);
             this.PerformLayout();
 
@@ -384,5 +512,15 @@
         private System.Windows.Forms.Panel pnlPicType;
         private System.Windows.Forms.RadioButton optPng;
         private System.Windows.Forms.RadioButton optBmp;
+        private System.Windows.Forms.GroupBox grpAA;
+        private System.Windows.Forms.RadioButton optAaOff;
+        private System.Windows.Forms.RadioButton optAa2;
+        private System.Windows.Forms.RadioButton optAa3;
+        private System.Windows.Forms.RadioButton optAa4;
+        private System.Windows.Forms.RadioButton optAa6;
+        private System.Windows.Forms.RadioButton optAa8;
+        private System.Windows.Forms.Button cmdSaveZoom;
+        private System.Windows.Forms.Button cmdLoadZoom;
+        private System.Windows.Forms.Label lblImageFormat;
 	}
 }

@@ -271,6 +271,12 @@ namespace MtFract
 				}
 			}
 
+			/// <summary>Shows the Coloring's current map and cycling (after a fractal file changed them).</summary>
+			public void RefreshFromColoring()
+			{
+				SetColoring();
+			}
+
 			public void BrowseForColorMap()
 			{
 				//lets the main form's File > Open Color Map menu reuse the Browse button

@@ -23,6 +23,11 @@ zoom videos.
   exponential color cycling.
 - **Zoom series**: zooms in automatically by a fixed factor per frame and saves each frame as a
   numbered PNG (or BMP), ready to assemble into a video.
+- **Save and restore**: pictures are saved as JSON (`.mtfract`) with everything needed to render them
+  again, and the last rendered picture is restored when the program starts. Saved PNGs carry the same
+  data, so any saved picture or video frame can be reopened.
+- **Export** of the location to Kalle's Fraktaler (`.kfr`) and Fractint (`.par`).
+- The default picture is 1920×1080. The picture's width and height are always even, as video encoders need.
 - The title bar shows the total magnification, e.g. `Zoom 10.4K`.
 
 ## Requirements
@@ -52,19 +57,36 @@ Or open `MtFract.sln` in Visual Studio. The `ColorMaps` folder is copied next to
 | Back to the whole set | **Restart** button |
 | Recolor without re-rendering | **Refresh** button |
 | Anti-aliasing on/off | **AA** button (right of Refresh); applies to the current picture right away |
-| Anti-aliasing quality | Options > Anti-aliasing samples |
+| Anti-aliasing quality | Options > Anti-aliasing samples, or the radio buttons in Save Zoom Series |
 | Play / pause the zoom series | ▶ / ⏸ button (right of AA); pause waits for the current frame to be saved |
 | Iteration limit | Depth drop-down on the toolbar |
 | Coordinates, size, render time, engine | Options > Parameters |
 | Color map and cycling | Options > Colors, File > Open Color Map |
 | Precision | Options > Precision > Double or Perturbation (deep zoom, default) |
 | GPU / smooth coloring | Options > Use GPU, Options > Smooth coloring |
+| Save / open a picture's settings | File > Save Fractal, File > Open Fractal (`.mtfract`, a PNG saved by MtFract, or an old `.txt`) |
+| Save the picture | File > Save Image As, or File > Save Next Image (the series' next numbered file) |
+| Export the location | File > Export > Kalle's Fraktaler (`.kfr`) or Fractint (`.par`) |
+
+### Files
+
+- **`.mtfract`** (File > Save Fractal) is JSON. It holds the picture size, the view's center and height
+  (coordinates as text, with all their digits), the iteration limit, precision, smooth coloring,
+  anti-aliasing, the color map with its colors, and the zoom series settings. Any section can be left out;
+  opening a file changes only what it contains.
+- **Last picture**: after every render, the same data is written to `%APPDATA%\MtFract\settings.json`
+  (with the window position) and restored on the next start. Start with `--fresh` to begin at the whole set.
+- **PNG files** saved by MtFract (Save Image As, Save Next Image, series frames) contain the picture's data
+  in a PNG text chunk, so File > Open Fractal can reopen them exactly.
+- **Export** writes the location, iteration limit and colors for other programs. They color differently,
+  so the pictures will not match exactly.
 
 ### Making a zoom video
 
-1. Open **Zoom > Series In (Auto)**. Choose **Zoom In**, set the zoom factor per frame (e.g. 1.01),
-   and set the center: type it, or click **Get Center** and then click the point on the picture.
-   Set the save folder, file prefix and format (PNG is the default).
+1. Open **Zoom > Series In (Auto)** (the **Save Zoom Series** window). Choose **Zoom In**, set the zoom
+   factor per frame (e.g. 1.01), and set the center: type it, or click **Get Center** and then click the
+   point on the picture. Set the save folder (default `Pictures\MtFract`), file prefix, format (PNG is the
+   default) and anti-aliasing. **Save...** and **Load...** keep these zoom settings in a file of their own.
 2. Click **OK**. The series runs by itself: each finished frame is saved as `MandelPic0001.png`,
    `MandelPic0002.png`, ... and the next frame starts. **Zoom > Manual** stops it.
 3. Assemble the frames with [ffmpeg](https://ffmpeg.org/) (see [Install-ffmpeg.md](Install-ffmpeg.md) for installing it):
@@ -82,6 +104,8 @@ Anti-aliasing and smooth coloring both reduce flicker and make the video compres
 |---|---|
 | `--bench [runs]` | Benchmark mode: renders fixed views (full set, zoomed, deep) with each engine, `runs` times each (default 5), checks that every engine gives identical iteration counts, and appends the results to `MtFract bench.txt` next to the exe |
 | `--nogpu` | Keeps DirectX out of the process entirely |
+| `--fresh` | Starts at the whole set instead of the last rendered picture |
+| *file* | Opens a `.mtfract` file, a PNG saved by MtFract, or an old `.txt` file at startup |
 
 ## Project layout
 
@@ -92,6 +116,7 @@ Anti-aliasing and smooth coloring both reduce flicker and make the video compres
 | `MtFract/MandelPerturb.cs` | Reference orbit and perturbation kernels (scalar, x4, x8, 2x8) |
 | `MtFract/MandelGpu.cs` | GPU compute shader (float and double) |
 | `MtFract/SmoothIter.cs` | Fractional iteration counts for smooth coloring |
+| `MtFract/FractalFile.cs` | `.mtfract` JSON format, `settings.json`, PNG text chunks, `.kfr`/`.par` export |
 | `MtFract/BigFloat.cs` | Arbitrary-precision coordinates for deep zoom |
 | `MtFract/Coloring.cs` | Color maps and color cycling |
 | `MtFract/frmMain.cs` | Main window, mouse handling, series and benchmark driver |

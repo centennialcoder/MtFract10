@@ -12,6 +12,13 @@ namespace MtFract
 	public partial class frmSeries : Form
 	{
 		private SeriesData m_data;
+
+		/// <summary>OK was clicked: the series data has the new settings (frmMain applies the anti-aliasing).</summary>
+		public event EventHandler Applied;
+		/// <summary>Save... was clicked: the series data has the form's settings; frmMain writes the file.</summary>
+		public event EventHandler SaveRequested;
+		/// <summary>Load... was clicked: frmMain reads a file into the series data and calls RefreshData.</summary>
+		public event EventHandler LoadRequested;
 		private const string DEC_FORMAT = "0.0000000000000000000000000000E+00";
 
 		#region frmSeries
@@ -133,18 +140,31 @@ namespace MtFract
 
 			private void cmdOK_Click(object sender, EventArgs e)
 			{
-				//Save all Data and save in m_data
+				ReadForm();
+				m_data.ZoomType = SelectedZoomType;		//anything but Manual starts the series
+				this.Hide();
+				Applied?.Invoke(this, EventArgs.Empty);
+			}
+
+			private void cmdSaveZoom_Click(object sender, EventArgs e)
+			{
+				//frmMain writes the file (it owns the anti-aliasing setting and the file dialogs)
+				ReadForm();
+				SaveRequested?.Invoke(this, EventArgs.Empty);
+			}
+
+			private void cmdLoadZoom_Click(object sender, EventArgs e)
+			{
+				//frmMain reads the file into the series data and calls RefreshData
+				LoadRequested?.Invoke(this, EventArgs.Empty);
+			}
+
+			/// <summary>Copies the form's fields into the series data.</summary>
+			private void ReadForm()
+			{
 				try
 				{
-					//ZoomType
-					if (optManual.Checked)
-						m_data.ZoomType = eZoomType.Manual;
-					else if (optSeriesZoomIn.Checked)
-						m_data.ZoomType = eZoomType.SeriesIn;
-					else if (optSeriesZoomOut.Checked)
-						m_data.ZoomType = eZoomType.SeriesOut;
-					else if (optSeriesZoomPan.Checked)
-						m_data.ZoomType = eZoomType.SeriesPan;
+					//ZoomType is set by OK only (setting it starts the series)
 
 					//Pan Zoom
 					int iTest;
@@ -186,7 +206,10 @@ namespace MtFract
                     else
                         m_data.Extension = ".bmp";
 
-					this.Hide();
+					//Anti-aliasing: the checked radio button's Tag is 0 (off) or N for N x N
+					foreach (Control c in grpAA.Controls)
+						if (c is RadioButton rb && rb.Checked && int.TryParse(rb.Tag as string, out int aa))
+							m_data.AntiAlias = aa;
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}
@@ -195,6 +218,28 @@ namespace MtFract
 		#endregion //frmSeries
 
 		#region //Methods
+
+			/// <summary>The zoom type chosen on the form (not applied until OK).</summary>
+			public eZoomType SelectedZoomType
+			{
+				get
+				{
+					if (optSeriesZoomIn.Checked) return eZoomType.SeriesIn;
+					if (optSeriesZoomOut.Checked) return eZoomType.SeriesOut;
+					if (optSeriesZoomPan.Checked) return eZoomType.SeriesPan;
+					return eZoomType.Manual;
+				}
+			}
+
+			/// <summary>Shows the data, with this zoom type selected (e.g. one loaded from a file, not started yet).</summary>
+			public void RefreshData(SeriesData formData, eZoomType showType)
+			{
+				RefreshData(formData);
+				if (showType == eZoomType.SeriesIn) optSeriesZoomIn.Checked = true;
+				else if (showType == eZoomType.SeriesOut) optSeriesZoomOut.Checked = true;
+				else if (showType == eZoomType.SeriesPan) optSeriesZoomPan.Checked = true;
+				txtZoomValue.Text = formData.ZoomVal.ToString();
+			}
 
 			public void RefreshData(SeriesData formData)
 			{
@@ -209,7 +254,7 @@ namespace MtFract
 					{
 						case eZoomType.Manual:
 							optManual.Checked = true;
-							//txtZoomValue.Text = "1.0";
+							txtZoomValue.Text = m_data.ZoomVal.ToString();		//kept for the next series
 							break;
 
 						case eZoomType.SeriesIn:
@@ -248,6 +293,19 @@ namespace MtFract
                         optPng.Checked = true;
                     else
                         optBmp.Checked = true;
+
+					//Anti-aliasing (0 = off; a size without a button picks the nearest one)
+					RadioButton best = optAaOff;
+					if (m_data.AntiAlias > 0)
+					{
+						int bestDiff = int.MaxValue;
+						foreach (RadioButton rb in new[] { optAa2, optAa3, optAa4, optAa6, optAa8 })
+						{
+							int d = Math.Abs(int.Parse((string)rb.Tag) - m_data.AntiAlias);
+							if (d < bestDiff) { bestDiff = d; best = rb; }
+						}
+					}
+					best.Checked = true;
 
 					this.Show();
 					this.TopMost = true;

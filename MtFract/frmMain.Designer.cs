@@ -44,6 +44,12 @@
 			this.savePicAsToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
 			this.openColorMapToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
 			this.exitToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
+			this.exportToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
+			this.exportKfrToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
+			this.exportParToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
+			this.fileSeparator1 = new System.Windows.Forms.ToolStripSeparator();
+			this.fileSeparator2 = new System.Windows.Forms.ToolStripSeparator();
+			this.fileSeparator3 = new System.Windows.Forms.ToolStripSeparator();
 			this.calculateToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
 			this.startToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
 			this.pauseToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
@@ -123,11 +129,15 @@
 			// 
 			this.fileToolStripMenuItem.DropDownItems.AddRange(new System.Windows.Forms.ToolStripItem[] {
 			this.openToolStripMenuItem,
-			this.openColorMapToolStripMenuItem,
 			this.saveFractalToolStripMenuItem,
-			this.copyToClipboardToolStripMenuItem,
-			this.saveNextPicToolStripMenuItem,
+			this.fileSeparator1,
 			this.savePicAsToolStripMenuItem,
+			this.saveNextPicToolStripMenuItem,
+			this.copyToClipboardToolStripMenuItem,
+			this.exportToolStripMenuItem,
+			this.fileSeparator2,
+			this.openColorMapToolStripMenuItem,
+			this.fileSeparator3,
 			this.exitToolStripMenuItem});
 			this.fileToolStripMenuItem.Name = "fileToolStripMenuItem";
 			this.fileToolStripMenuItem.Overflow = System.Windows.Forms.ToolStripItemOverflow.AsNeeded;
@@ -159,14 +169,15 @@
 			// 
 			this.saveNextPicToolStripMenuItem.Name = "saveNextPicToolStripMenuItem";
 			this.saveNextPicToolStripMenuItem.Size = new System.Drawing.Size(171, 22);
-			this.saveNextPicToolStripMenuItem.Text = "SaveNext Pic";
+			this.saveNextPicToolStripMenuItem.Text = "Save Next Image";
+			this.saveNextPicToolStripMenuItem.ToolTipText = "Save the picture as the next numbered file of the zoom series";
 			this.saveNextPicToolStripMenuItem.Click += new System.EventHandler(this.saveNextPicToolStripMenuItem_Click);
 			// 
 			// savePicAsToolStripMenuItem
 			// 
 			this.savePicAsToolStripMenuItem.Name = "savePicAsToolStripMenuItem";
 			this.savePicAsToolStripMenuItem.Size = new System.Drawing.Size(171, 22);
-			this.savePicAsToolStripMenuItem.Text = "Save Pic As";
+			this.savePicAsToolStripMenuItem.Text = "Save Image As...";
 			this.savePicAsToolStripMenuItem.Click += new System.EventHandler(this.savePicAsToolStripMenuItem_Click);
 			// 
 			// openColorMapToolStripMenuItem
@@ -182,6 +193,41 @@
 			this.exitToolStripMenuItem.Size = new System.Drawing.Size(171, 22);
 			this.exitToolStripMenuItem.Text = "Exit";
 			this.exitToolStripMenuItem.Click += new System.EventHandler(this.exitToolStripMenuItem_Click);
+			//
+			// exportToolStripMenuItem
+			//
+			this.exportToolStripMenuItem.DropDownItems.AddRange(new System.Windows.Forms.ToolStripItem[] {
+			this.exportKfrToolStripMenuItem,
+			this.exportParToolStripMenuItem});
+			this.exportToolStripMenuItem.Name = "exportToolStripMenuItem";
+			this.exportToolStripMenuItem.Size = new System.Drawing.Size(171, 22);
+			this.exportToolStripMenuItem.Text = "Export";
+			//
+			// exportKfrToolStripMenuItem
+			//
+			this.exportKfrToolStripMenuItem.Name = "exportKfrToolStripMenuItem";
+			this.exportKfrToolStripMenuItem.Size = new System.Drawing.Size(260, 22);
+			this.exportKfrToolStripMenuItem.Text = "Kalle\'s Fraktaler location (.kfr)...";
+			this.exportKfrToolStripMenuItem.Click += new System.EventHandler(this.exportKfrToolStripMenuItem_Click);
+			//
+			// exportParToolStripMenuItem
+			//
+			this.exportParToolStripMenuItem.Name = "exportParToolStripMenuItem";
+			this.exportParToolStripMenuItem.Size = new System.Drawing.Size(260, 22);
+			this.exportParToolStripMenuItem.Text = "Fractint parameters (.par)...";
+			this.exportParToolStripMenuItem.Click += new System.EventHandler(this.exportParToolStripMenuItem_Click);
+			//
+			// fileSeparator1
+			//
+			this.fileSeparator1.Name = "fileSeparator1";
+			//
+			// fileSeparator2
+			//
+			this.fileSeparator2.Name = "fileSeparator2";
+			//
+			// fileSeparator3
+			//
+			this.fileSeparator3.Name = "fileSeparator3";
 			// 
 			// calculateToolStripMenuItem
 			// 
@@ -411,6 +457,12 @@
 		private System.Windows.Forms.ToolStripMenuItem savePicAsToolStripMenuItem;
 		private System.Windows.Forms.ToolStripMenuItem openColorMapToolStripMenuItem;
 		private System.Windows.Forms.ToolStripMenuItem exitToolStripMenuItem;
+		private System.Windows.Forms.ToolStripMenuItem exportToolStripMenuItem;
+		private System.Windows.Forms.ToolStripMenuItem exportKfrToolStripMenuItem;
+		private System.Windows.Forms.ToolStripMenuItem exportParToolStripMenuItem;
+		private System.Windows.Forms.ToolStripSeparator fileSeparator1;
+		private System.Windows.Forms.ToolStripSeparator fileSeparator2;
+		private System.Windows.Forms.ToolStripSeparator fileSeparator3;
 		private System.Windows.Forms.ToolStripMenuItem calculateToolStripMenuItem;
 		private System.Windows.Forms.ToolStripMenuItem startToolStripMenuItem;
 		private System.Windows.Forms.ToolStripMenuItem pauseToolStripMenuItem;

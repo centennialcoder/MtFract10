@@ -159,6 +159,10 @@ namespace MtFract
 				}
 			}
 
+			/// <summary>Anti-aliasing for the series (and the main window): 0 = off, else N for N x N samples.
+			/// Only carries the setting between frmSeries and frmMain, which owns it.</summary>
+			public int AntiAlias { get; set; }
+
 			public System.Drawing.Imaging.ImageFormat Format
 			{
 				get { return m_format; }
@@ -173,11 +177,12 @@ namespace MtFract
 				//default constructor
 				m_zoomType = eZoomType.Manual;
 				m_PanPix = 0;
-				m_zoomVal = 1.01F;
+				m_zoomVal = 1.01;		//double (1.01F showed as 1.00999999)
 				m_zoomCenter = new MultiPt(0d, 0d);
 				m_bWaitingForCenter = false;
 
-				m_SavePath = System.Reflection.Assembly.GetExecutingAssembly().Location;
+				//PicturesMtFract (the old default was the exe file itself, not a folder); created when the first frame is saved
+				m_SavePath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "MtFract");
 				m_SavePrefix = "MandelPic";
 				m_NextSaveNum = 1;
 				m_Extension = ".png";		//lossless and much smaller than bmp (video frames)
