@@ -282,14 +282,13 @@ namespace MtFract
 
 			private Color ComputeColorForIteration(int NumIter)
 			{	//Compute color for a single iteration count - extracted for reuse
-				Color colorOut = Color.Black;
-				int colorIdx = 0;
+				double pos;		//position in the color map before wrapping
 
 				//linear below cycleStart
-				if ((NumIter < _cycleStart) || (_cycleFactor == 0))
+				if ((NumIter < _cycleStart) || (_cycleFactor <= 0))
 				{
 					//cannot process functions with cycleFactor of 0 (1/cf)
-					colorIdx = NumIter % NumColors;
+					pos = NumIter;
 				}
 				else
 				{
@@ -298,26 +297,32 @@ namespace MtFract
 
 					switch (CycleType)
 					{
-						case eCycleType.Linear:
-							colorIdx = _cycleStart + (int)(adjustedIter / _cycleFactor);
-							break;
-
 						case eCycleType.Geometric:
-							colorIdx = _cycleStart + (int)(System.Math.Pow(adjustedIter, (1d / _cycleFactor)));
+							pos = _cycleStart + System.Math.Pow(adjustedIter, 1d / _cycleFactor);
 							break;
 
 						case eCycleType.Exponential:
-							//ln(x)/Ln(factor) = Log factor(x)
-							//exponential coloring uses Log base (cyclefactor) of numIter
-							colorIdx = CycleStart + (int)(System.Math.Log(adjustedIter) / System.Math.Log(_cycleFactor));
+						{
+							//Log base (cyclefactor) of the iterations past cycleStart: ln(x)/ln(factor).
+							//x is at least 1 (log(0) is -infinity, which made a negative color index at cycleStart),
+							//and a factor of 1 or less (log base <= 1 is undefined) uses base e.
+							double logBase = (_cycleFactor > 1.000001) ? System.Math.Log(_cycleFactor) : 1d;
+							pos = _cycleStart + System.Math.Log(System.Math.Max(adjustedIter, 1)) / logBase;
+							break;
+						}
+
+						default:	//Linear
+							pos = _cycleStart + adjustedIter / _cycleFactor;
 							break;
 					}
-					colorIdx = colorIdx % NumColors;
 				}
 
-				//look up color from ColorMap
-				colorOut = ColorMap[colorIdx];
-				return colorOut;
+				//wrap into the map (never negative, never past the end, 0 for NaN or infinity)
+				long colorIdx = (double.IsNaN(pos) || double.IsInfinity(pos)) ? 0 : (long)System.Math.Floor(pos);
+				int n = ColorMap.Length;
+				colorIdx %= n;
+				if (colorIdx < 0) colorIdx += n;
+				return ColorMap[colorIdx];
 			}
 
 			private void BuildColorCache(int MaxIter)
