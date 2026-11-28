@@ -118,6 +118,9 @@ namespace MtFract
 			//Options > Precision > Perturbation (deep zoom) menu item
 			private ToolStripMenuItem _perturbationMenuItem;
 
+			//Options > Smooth coloring menu item
+			private ToolStripMenuItem _smoothMenuItem;
+
 			//Benchmark view 2: zoomed-in area near the main cardioid's neck (center -0.74993072836, 0.05946278310),
 			//same real-axis width as Mark's 3840x2016 view, height set for the 1920x1080 benchmark picture
 			private static readonly MultiRect BENCH_ZOOM_RECT = new MultiRect(
@@ -241,6 +244,16 @@ namespace MtFract
 						_useGpuMenuItem.CheckedChanged += useGpuMenuItem_CheckedChanged;
 						optionsToolStripMenuItem.DropDownItems.Add(_useGpuMenuItem);
 						_plot.GpuMode = (Program.BenchRuns > 0) ? eGpuMode.Off : (_useGpuMenuItem.Checked ? eGpuMode.Auto : eGpuMode.Off);
+
+						//Options > Smooth coloring: on by default (off in the benchmark, so its timings stay comparable)
+						_smoothMenuItem = new ToolStripMenuItem();
+						_smoothMenuItem.Text = "Smooth coloring";
+						_smoothMenuItem.ToolTipText = "Blend colors between iteration bands (fractional iteration counts; not on the GPU)";
+						_smoothMenuItem.CheckOnClick = true;
+						_smoothMenuItem.Checked = (Program.BenchRuns == 0);
+						_plot.Smooth = _smoothMenuItem.Checked;
+						_smoothMenuItem.CheckedChanged += smoothMenuItem_CheckedChanged;
+						optionsToolStripMenuItem.DropDownItems.Add(_smoothMenuItem);
 
 						Log.Info("Initial plot {0}x{1}, {2} iterations, {3} x{4}, SIMD {5}", picFractal.Width, picFractal.Height,
 							DEFAULT_ITERATIONS, DEFAULT_CYCLE_TYPE, DEFAULT_CYCLE_FACTOR, MandelSimd.Description);
@@ -1418,6 +1431,24 @@ namespace MtFract
 				{
 					_plot.GpuMode = _useGpuMenuItem.Checked ? eGpuMode.Auto : eGpuMode.Off;
 					Log.Info("Use GPU: {0}", _useGpuMenuItem.Checked);
+				}
+			}
+
+			private void smoothMenuItem_CheckedChanged(object sender, EventArgs e)
+			{
+				//Options > Smooth coloring: recolor if the picture already has fractions, otherwise render it again
+				if (_plot == null) return;
+				bool on = _smoothMenuItem.Checked;
+				_plot.Smooth = on;
+				Log.Info("Smooth coloring: {0}", on);
+				if (!on || _plot.HasFractions)
+				{
+					_plot.Recolor();
+				}
+				else
+				{
+					_recalcAll = true;
+					RenderNextPlot();
 				}
 			}
 

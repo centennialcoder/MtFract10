@@ -26,10 +26,20 @@ namespace MtFract
 		/// Iteration counts for the points (x, ys[k]), written to counts[k].
 		/// Same result as calling MandNumber(x, ys[k], maxIter) for each k.
 		/// </summary>
-		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
 		public static void Compute(double x, ReadOnlySpan<double> ys, Span<int> counts, int maxIter)
 		{
+			Compute(x, ys, counts, Span<byte>.Empty, maxIter);
+		}
+
+		/// <summary>
+		/// Same, and when frac is not empty also the smooth-coloring fraction of each escaped point
+		/// (SmoothIter.Fraction). The counts are the same either way.
+		/// </summary>
+		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
+		public static void Compute(double x, ReadOnlySpan<double> ys, Span<int> counts, Span<byte> frac, int maxIter)
+		{
 			int n = ys.Length;
+			bool smooth = !frac.IsEmpty;
 			int[] pendingRows = ArrayPool<int>.Shared.Rent(n);
 			double[] pendingY = ArrayPool<double>.Shared.Rent(n + 8);
 			try
@@ -61,28 +71,34 @@ namespace MtFract
 				{
 					Span<double> group = stackalloc double[8];
 					Span<int> result = stackalloc int[8];
+					Span<byte> fr = stackalloc byte[8];
 					for (; start < pending; start += 8)
 					{
 						FillGroup(pendingY, start, pending, group);
-						Iterate512(x, group, result, maxIter);
-						Store(pendingRows, start, pending, result, counts);
+						Iterate512(x, group, result, fr, smooth, maxIter);
+						Store(pendingRows, start, pending, result, counts, fr, frac);
 					}
 				}
 				else if (Lanes == 4)
 				{
 					Span<double> group = stackalloc double[4];
 					Span<int> result = stackalloc int[4];
+					Span<byte> fr = stackalloc byte[4];
 					for (; start < pending; start += 4)
 					{
 						FillGroup(pendingY, start, pending, group);
-						Iterate256(x, group, result, maxIter);
-						Store(pendingRows, start, pending, result, counts);
+						Iterate256(x, group, result, fr, smooth, maxIter);
+						Store(pendingRows, start, pending, result, counts, fr, frac);
 					}
 				}
 				else
 				{
 					for (; start < pending; start++)
-						counts[pendingRows[start]] = IterateScalar(x, pendingY[start], maxIter);
+					{
+						int row = pendingRows[start];
+						counts[row] = IterateScalar(x, pendingY[start], maxIter, out byte f);
+						if (smooth) frac[row] = f;
+					}
 				}
 			}
 			finally
@@ -103,15 +119,19 @@ namespace MtFract
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		private static void Store(int[] pendingRows, int start, int pending, Span<int> result, Span<int> counts)
+		private static void Store(int[] pendingRows, int start, int pending, Span<int> result, Span<int> counts,
+			Span<byte> fr, Span<byte> frac)
 		{
 			int take = Math.Min(result.Length, pending - start);
 			for (int lane = 0; lane < take; lane++)
 				counts[pendingRows[start + lane]] = result[lane];
+			if (!frac.IsEmpty)
+				for (int lane = 0; lane < take; lane++)
+					frac[pendingRows[start + lane]] = fr[lane];
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
-		private static void Iterate512(double x, ReadOnlySpan<double> ys, Span<int> result, int maxIter)
+		private static void Iterate512(double x, ReadOnlySpan<double> ys, Span<int> result, Span<byte> fr, bool smooth, int maxIter)
 		{
 			Vector512<double> cr = Vector512.Create(x);
 			Vector512<double> ci = Vector512.Create(ys);
@@ -123,12 +143,23 @@ namespace MtFract
 			Vector512<double> zr2 = zr * zr, zi2 = zi * zi;
 			Vector512<double> count = one;
 			Vector512<double> active = Vector512<double>.AllBitsSet;
+			Vector512<double> escR = Vector512<double>.Zero, escI = Vector512<double>.Zero;	//z where each lane escaped
+			ulong activeBits = 0xFF;
 
 			for (int cnt = 1; cnt < maxIter; cnt++)
 			{
 				//a lane stops counting the first time |z|^2 >= 4 (checked before each step, like the scalar loop)
-				active &= Vector512.LessThan(zr2 + zi2, four);
-				if (Vector512.ExtractMostSignificantBits(active) == 0)
+				Vector512<double> still = active & Vector512.LessThan(zr2 + zi2, four);
+				ulong stillBits = Vector512.ExtractMostSignificantBits(still);
+				if (smooth && stillBits != activeBits)
+				{	//some lanes just escaped: keep their z (stopped lanes keep iterating and would overflow)
+					Vector512<double> justDone = Vector512.AndNot(active, still);
+					escR = Vector512.ConditionalSelect(justDone, zr, escR);
+					escI = Vector512.ConditionalSelect(justDone, zi, escI);
+				}
+				active = still;
+				activeBits = stillBits;
+				if (stillBits == 0)
 					break;
 
 				//z = z^2 + c, same operations and order as MandNumber
@@ -140,11 +171,16 @@ namespace MtFract
 			}
 
 			for (int lane = 0; lane < 8; lane++)
-				result[lane] = (int)count.GetElement(lane);
+			{
+				int c = (int)count.GetElement(lane);
+				result[lane] = c;
+				if (smooth && c < maxIter)
+					fr[lane] = SmoothIter.Fraction(escR.GetElement(lane), escI.GetElement(lane), x, ys[lane]);
+			}
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
-		private static void Iterate256(double x, ReadOnlySpan<double> ys, Span<int> result, int maxIter)
+		private static void Iterate256(double x, ReadOnlySpan<double> ys, Span<int> result, Span<byte> fr, bool smooth, int maxIter)
 		{
 			Vector256<double> cr = Vector256.Create(x);
 			Vector256<double> ci = Vector256.Create(ys);
@@ -156,11 +192,22 @@ namespace MtFract
 			Vector256<double> zr2 = zr * zr, zi2 = zi * zi;
 			Vector256<double> count = one;
 			Vector256<double> active = Vector256<double>.AllBitsSet;
+			Vector256<double> escR = Vector256<double>.Zero, escI = Vector256<double>.Zero;
+			uint activeBits = 0xF;
 
 			for (int cnt = 1; cnt < maxIter; cnt++)
 			{
-				active &= Vector256.LessThan(zr2 + zi2, four);
-				if (Vector256.ExtractMostSignificantBits(active) == 0)
+				Vector256<double> still = active & Vector256.LessThan(zr2 + zi2, four);
+				uint stillBits = Vector256.ExtractMostSignificantBits(still);
+				if (smooth && stillBits != activeBits)
+				{
+					Vector256<double> justDone = Vector256.AndNot(active, still);
+					escR = Vector256.ConditionalSelect(justDone, zr, escR);
+					escI = Vector256.ConditionalSelect(justDone, zi, escI);
+				}
+				active = still;
+				activeBits = stillBits;
+				if (stillBits == 0)
 					break;
 
 				zi = two * zr * zi + ci;
@@ -171,11 +218,16 @@ namespace MtFract
 			}
 
 			for (int lane = 0; lane < 4; lane++)
-				result[lane] = (int)count.GetElement(lane);
+			{
+				int c = (int)count.GetElement(lane);
+				result[lane] = c;
+				if (smooth && c < maxIter)
+					fr[lane] = SmoothIter.Fraction(escR.GetElement(lane), escI.GetElement(lane), x, ys[lane]);
+			}
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
-		private static int IterateScalar(double r0, double i0, int maxIter)
+		private static int IterateScalar(double r0, double i0, int maxIter, out byte frac)
 		{
 			int cnt = 1;
 			double rnew = r0, inew = i0;
@@ -188,6 +240,7 @@ namespace MtFract
 				isq = inew * inew;
 				cnt++;
 			}
+			frac = (cnt < maxIter) ? SmoothIter.Fraction(rnew, inew, r0, i0) : (byte)0;
 			return cnt;
 		}
 	}

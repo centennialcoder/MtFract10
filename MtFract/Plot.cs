@@ -88,6 +88,9 @@ namespace MtFract
 			private Rectangle _newPlotRect;			//resize size - delayed resize
 			private int[][] plot;						//array of measured iterations
 			private int[][] nextPlot;					//values from next plot
+			private byte[][] fracPlot;					//smooth-coloring fraction of each pixel (SmoothIter); a column may be null
+			private byte[][] nextFrac;					//fractions for nextPlot
+			private bool _smooth = true;				//compute fractions and blend colors between bands
 			private bool _isAa;							//2x anti-aliasing
 
 			//Wait for next recalc flags
@@ -298,6 +301,23 @@ namespace MtFract
 			{
 				get { return _colorLookup; }
 				set { _colorLookup = value; }
+			}
+
+			/// <summary>
+			/// Smooth coloring: blend colors between iteration bands (fractional iteration counts).
+			/// The integer counts are the same either way. Takes effect on the next render; call
+			/// Recolor() to apply it to the current picture (works when the picture was rendered with it on).
+			/// </summary>
+			public bool Smooth
+			{
+				get { return _smooth; }
+				set { _smooth = value; }
+			}
+
+			/// <summary>True if the finished picture has smooth-coloring fractions (rendered with Smooth on, on the CPU).</summary>
+			public bool HasFractions
+			{
+				get { return fracPlot != null && fracPlot.Length > 0 && fracPlot[fracPlot.Length / 2] != null; }
 			}
 
 			public int NumPixels
@@ -724,7 +744,7 @@ namespace MtFract
 					for (int col = 0; col < plot.Length; col++)
 					{
 						//for each column in plot
-						SetColPixelsInBmp(col, plot[col]);
+						SetColPixelsInBmp(col, plot[col], fracPlot[col]);
 					}
 					_pixDirty = true;
 					FlushPixelsToBitmap();
@@ -786,6 +806,8 @@ namespace MtFract
 					//initialize newplot & m_nextplot
 					newplot = new int[width][];
 					nextPlot = new int[width][];
+					byte[][] newFrac = new byte[width][];	//columns stay null (no smoothing) until rendered
+					nextFrac = new byte[width][];
 
 					//create column arrays
 					for (int x = 0; x < width; x++)
@@ -802,12 +824,19 @@ namespace MtFract
 							{
 								newplot[x][y] = plot[x][y];
 							}
+							byte[] oldFrac = (fracPlot != null && x < fracPlot.Length) ? fracPlot[x] : null;
+							if (oldFrac != null)
+							{
+								newFrac[x] = new byte[height];
+								Array.Copy(oldFrac, newFrac[x], Math.Min(maxRow, oldFrac.Length));
+							}
 						}
 
 					}
 
 					//copy back
 					plot = newplot;
+					fracPlot = newFrac;
 
 					//resize PlotRect
 					_plotRect.Width = width;
@@ -1137,7 +1166,8 @@ namespace MtFract
 								for (int row = 0, idx = col; row < height; row++, idx += width)
 									column[row] = counts[idx];
 								nextPlot[col] = column;
-								SetColPixelsInBmp(col, column);
+								nextFrac[col] = null;	//the GPU gives whole counts only
+								SetColPixelsInBmp(col, column, null);
 							});
 							_lastEngine = (gpuDouble ? "GPU double (" : "GPU float (") + MandelGpu.DeviceName + ")";
 						}
@@ -1155,6 +1185,7 @@ namespace MtFract
 					else
 						_lastEngine = "CPU " + _dataType;
 					Console.WriteLine(string.Format("Starting CalcMandelColumns from {0} to {1}", startCol, PlotRect.Width - 1));
+					bool smooth = _smooth;
 					result =
 						Parallel.For(startCol, PlotRect.Width, (col, ColState) =>
 
@@ -1164,17 +1195,20 @@ namespace MtFract
 						if (orbit != null)
 						{
 							int[] column = new int[height];
-							MandelPerturb.ComputeColumn(orbit, col, refCol, refRow, pertStepX, pertStepY, column, _numIterations);
+							byte[] frac = smooth ? new byte[height] : null;
+							MandelPerturb.ComputeColumn(orbit, col, refCol, refRow, pertStepX, pertStepY, column, frac, _numIterations);
 							nextPlot[col] = column;
+							nextFrac[col] = frac;
 						}
 						else
 						{
 							MultiFloat colVal = new MultiFloat(_complexRect.x0D + iterStep.xD * col);
-							nextPlot[col] = CalcSingleColumn(col, colVal);
+							nextPlot[col] = CalcSingleColumn(col, colVal, smooth, out byte[] frac);
+							nextFrac[col] = frac;
 						}
 
 						//set pixels for this col in bmpPlot
-						SetColPixelsInBmp(col, nextPlot[col]);
+						SetColPixelsInBmp(col, nextPlot[col], nextFrac[col]);
 
 						//test if we want to pause
 						if (RenderStatus == eRenderStatus.Render_Paused)
@@ -1217,6 +1251,7 @@ namespace MtFract
 						for (int col = startCol; col < lastCol; col++)
 						{
 							plot[col] = nextPlot[col];
+							fracPlot[col] = nextFrac[col];
 						}
 						Log.Info("Render finished in {0:0} ms on {1}", _lastRenderTime.TotalMilliseconds, _lastEngine);
 
@@ -1288,11 +1323,14 @@ namespace MtFract
 			}
 
 			[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-			private int[] CalcSingleColumn(int curCol, MultiFloat rVal)
+			private int[] CalcSingleColumn(int curCol, MultiFloat rVal, bool smooth, out byte[] fracOut)
 			{
 				//calculate all points (i axis) for a single column in Mandelbrot plot - returning that column
+				//(and, if smooth, each point's smooth-coloring fraction in fracOut)
 				eShortCut colShortcut;
 				int[] colOut = new int[PlotRect.Height];	//output array
+				byte[] frac = smooth ? new byte[colOut.Length] : null;
+				fracOut = frac;
 
 				//rows that need a full Double calculation are collected and done together with SIMD
 				int[] simdRows = null;
@@ -1342,13 +1380,14 @@ namespace MtFract
 								if ((origCol < 0) || (origCol >= PlotRect.Width) ||
 									(origRow < 0) || (origRow >= PlotRect.Height))
 								{
-									Console.WriteLine("invalid Pan copy ({0},{1}) to ({2},{3})", 
+									Console.WriteLine("invalid Pan copy ({0},{1}) to ({2},{3})",
 										origCol, origRow, curCol, row);
 									//just try double
-									colOut[row] = MandNumber(rVal.val, _rowY[row], _numIterations);
+									colOut[row] = MandNumber(rVal.val, _rowY[row], _numIterations, out byte f);
+									if (frac != null) frac[row] = f;
 								}
 								else
-									colOut[row] = plot[origCol][origRow];
+									CopyOldPoint(origCol, origRow, row, colOut, frac);
 								break;
 
 							case eShortCut.ZoomOut:
@@ -1359,12 +1398,13 @@ namespace MtFract
 								if ((origCol < 0) || (origCol >= PlotRect.Width) ||
 									(origRow < 0) || (origRow >= PlotRect.Height))
 								{
-									Console.WriteLine("invalid ZoomOut copy ({0},{1}) to ({2},{3})", 
+									Console.WriteLine("invalid ZoomOut copy ({0},{1}) to ({2},{3})",
 										origCol, origRow, curCol, row);
-									colOut[row] = MandNumber(rVal.val, _rowY[row], _numIterations);
+									colOut[row] = MandNumber(rVal.val, _rowY[row], _numIterations, out byte f);
+									if (frac != null) frac[row] = f;
 								}
 								else
-									colOut[row] = plot[origCol][origRow];
+									CopyOldPoint(origCol, origRow, row, colOut, frac);
 								break;
 
 							default:
@@ -1389,24 +1429,30 @@ namespace MtFract
 						if (simdCount == colOut.Length)
 						{
 							//whole column (the usual case)
-							MandelSimd.Compute(rVal.val, _rowY.AsSpan(0, colOut.Length), colOut, _numIterations);
+							MandelSimd.Compute(rVal.val, _rowY.AsSpan(0, colOut.Length), colOut, frac, _numIterations);
 						}
 						else
 						{
 							double[] ys = ArrayPool<double>.Shared.Rent(simdCount);
 							int[] counts = ArrayPool<int>.Shared.Rent(simdCount);
+							byte[] fr = ArrayPool<byte>.Shared.Rent(simdCount);
 							try
 							{
 								for (int k = 0; k < simdCount; k++)
 									ys[k] = _rowY[simdRows[k]];
-								MandelSimd.Compute(rVal.val, ys.AsSpan(0, simdCount), counts.AsSpan(0, simdCount), _numIterations);
+								MandelSimd.Compute(rVal.val, ys.AsSpan(0, simdCount), counts.AsSpan(0, simdCount),
+									frac != null ? fr.AsSpan(0, simdCount) : Span<byte>.Empty, _numIterations);
 								for (int k = 0; k < simdCount; k++)
+								{
 									colOut[simdRows[k]] = counts[k];
+									if (frac != null) frac[simdRows[k]] = fr[k];
+								}
 							}
 							finally
 							{
 								ArrayPool<double>.Shared.Return(ys);
 								ArrayPool<int>.Shared.Return(counts);
+								ArrayPool<byte>.Shared.Return(fr);
 							}
 						}
 					}
@@ -1420,8 +1466,19 @@ namespace MtFract
 				return colOut;
 			}
 
+			/// <summary>Copies a point of the previous plot (count and, if wanted, its smooth fraction).</summary>
+			private void CopyOldPoint(int origCol, int origRow, int row, int[] colOut, byte[] frac)
+			{
+				colOut[row] = plot[origCol][origRow];
+				if (frac != null)
+				{
+					byte[] old = fracPlot[origCol];
+					frac[row] = (old != null) ? old[origRow] : SmoothIter.NONE;
+				}
+			}
+
 			[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-			private void SetColPixelsInBmp(int col, int[] MandVal)
+			private void SetColPixelsInBmp(int col, int[] MandVal, byte[] frac)
 			{
 				//Set pixels for this col in the pixel buffer using color mapping.
 				//No lock: each column touches only its own bytes. FlushPixelsToBitmap copies them to _bmpPlot.
@@ -1431,9 +1488,12 @@ namespace MtFract
 				int stride = _pixStride;
 				int rows = Math.Min(_pixH, MandVal.Length);
 				int offset = col * 3;
+				bool smooth = _smooth && frac != null && frac.Length >= rows;
 				for (int row = 0; row < rows; row++, offset += stride)
 				{
-					Color color = _colorLookup.ColorLookup(MandVal[row], _numIterations);
+					Color color = smooth
+						? _colorLookup.ColorLookupSmooth(MandVal[row], frac[row], _numIterations)
+						: _colorLookup.ColorLookup(MandVal[row], _numIterations);
 					buf[offset] = color.B;
 					buf[offset + 1] = color.G;
 					buf[offset + 2] = color.R;
@@ -1499,11 +1559,12 @@ namespace MtFract
 			}
 
 			[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-			private int MandNumber(double r0, double i0, int RenderDepth)
+			private int MandNumber(double r0, double i0, int RenderDepth, out byte frac)
 			{	//tests Complex number C to determine if it is in Mandelbrot set
 				//limit n-> inf  Cn = Cn-1 ^ 2 + C0
-				// if |Cn| >= 2, return n
+				// if |Cn| >= 2, return n (and frac, its smooth-coloring fraction)
 				//otherwise return RenderDepth
+				frac = 0;
 
 				//points inside the main cardioid or the period-2 bulb never escape: skip iterating
 				double xq = r0 - 0.25;
@@ -1534,7 +1595,8 @@ namespace MtFract
 					cnt++;
 				}
 
-				//smooth coloring - return double d = n - log2(log(abs(Cn)) / log(RenderDepth))
+				if (cnt < RenderDepth)
+					frac = SmoothIter.Fraction(rnew, inew, r0, i0);
 				return cnt;
 			}
 

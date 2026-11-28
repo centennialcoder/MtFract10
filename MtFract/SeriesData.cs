@@ -180,8 +180,8 @@ namespace MtFract
 				m_SavePath = System.Reflection.Assembly.GetExecutingAssembly().Location;
 				m_SavePrefix = "MandelPic";
 				m_NextSaveNum = 1;
-				m_Extension = ".bmp";
-				m_format = System.Drawing.Imaging.ImageFormat.Bmp;
+				m_Extension = ".png";		//lossless and much smaller than bmp (video frames)
+				m_format = System.Drawing.Imaging.ImageFormat.Png;
 			}
 
 		#endregion //Constructors

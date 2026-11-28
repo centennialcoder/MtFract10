@@ -255,6 +255,31 @@ namespace MtFract
 				catch (Exception ex) { cErrlog.Log(ex); return Color.Black; }
 			}
 
+			/// <summary>
+			/// Color for a smooth iteration value s = NumIter - t (t decoded from frac): the blend of the
+			/// colors of the two whole counts around s. Points in the set stay black.
+			/// </summary>
+			public System.Drawing.Color ColorLookupSmooth(int NumIter, byte frac, int MaxIter)
+			{
+				if ((NumIter >= MaxIter) || (NumIter < 1) || (NumColors == 0))
+					return Color.Black;
+
+				double s = NumIter - SmoothIter.Decode(frac);
+				int lo = (int)Math.Floor(s);
+				double w = s - lo;
+				//stay on real colors: count 0 is black and MaxIter means "in the set"
+				if (lo < 1) { lo = 1; w = 0; }
+				int hi = lo + 1;
+				if (hi > MaxIter - 1) { hi = MaxIter - 1; if (lo > hi) lo = hi; }
+
+				Color a = ColorLookup(lo, MaxIter);
+				Color b = ColorLookup(hi, MaxIter);
+				int r = (int)(a.R + (b.R - a.R) * w + 0.5);
+				int g = (int)(a.G + (b.G - a.G) * w + 0.5);
+				int bl = (int)(a.B + (b.B - a.B) * w + 0.5);
+				return Color.FromArgb(r, g, bl);
+			}
+
 			private Color ComputeColorForIteration(int NumIter)
 			{	//Compute color for a single iteration count - extracted for reuse
 				Color colorOut = Color.Black;

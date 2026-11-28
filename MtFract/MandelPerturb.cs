@@ -1,4 +1,4 @@
-﻿// MandelPerturb.cs - deep zoom by perturbation theory.
+// MandelPerturb.cs - deep zoom by perturbation theory.
 //
 // One reference point C (the pixel at the middle of the picture) is iterated in arbitrary precision:
 //     Z(0) = 0,  Z(n+1) = Z(n)^2 + C
@@ -173,9 +173,17 @@ namespace MtFract
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
 		public static int Iterate(ReferenceOrbit orbit, double dcr, double dci, int maxIter)
 		{
+			return Iterate(orbit, dcr, dci, maxIter, out _);
+		}
+
+		/// <summary>Same, plus the smooth-coloring fraction (SmoothIter.Fraction) of an escaped pixel.</summary>
+		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
+		public static int Iterate(ReferenceOrbit orbit, double dcr, double dci, int maxIter, out byte frac)
+		{
 			double[] Zr = orbit.Zr;
 			double[] Zi = orbit.Zi;
 			int last = orbit.Length - 1;
+			frac = 0;
 			if (last < 1)
 				return 1;
 
@@ -202,7 +210,10 @@ namespace MtFract
 				if (n >= maxIter)
 					return maxIter;
 				if (mag >= 4.0)
+				{
+					frac = EscapeFraction(orbit, zr, zi, dcr, dci);
 					return n;
+				}
 
 				//rebase: z is closer to 0 than to the reference, or the reference has run out
 				if (mag < dzr * dzr + dzi * dzi || m == last)
@@ -220,19 +231,39 @@ namespace MtFract
 		public static void ComputeColumn(ReferenceOrbit orbit, int col, int refCol, int refRow,
 			double stepX, double stepY, Span<int> counts, int maxIter)
 		{
+			ComputeColumn(orbit, col, refCol, refRow, stepX, stepY, counts, Span<byte>.Empty, maxIter);
+		}
+
+		/// <summary>Same, and when frac is not empty also each escaped pixel's smooth-coloring fraction.</summary>
+		public static void ComputeColumn(ReferenceOrbit orbit, int col, int refCol, int refRow,
+			double stepX, double stepY, Span<int> counts, Span<byte> frac, int maxIter)
+		{
 			double dcr = (col - refCol) * stepX;
 			if (orbit.Length >= 2)
 			{
 				int lanes = Lanes;
-				if (lanes == 16) { Column512x2(orbit, dcr, refRow, stepY, counts, maxIter); return; }
-				if (lanes == 8) { Column512(orbit, dcr, refRow, stepY, counts, maxIter); return; }
-				if (lanes == 4) { Column256(orbit, dcr, refRow, stepY, counts, maxIter); return; }
+				if (lanes == 16) { Column512x2(orbit, dcr, refRow, stepY, counts, frac, maxIter); return; }
+				if (lanes == 8) { Column512(orbit, dcr, refRow, stepY, counts, frac, maxIter); return; }
+				if (lanes == 4) { Column256(orbit, dcr, refRow, stepY, counts, frac, maxIter); return; }
 			}
+			bool smooth = !frac.IsEmpty;
 			for (int row = 0; row < counts.Length; row++)
 			{
 				double dci = -(row - refRow) * stepY;
-				counts[row] = Iterate(orbit, dcr, dci, maxIter);
+				counts[row] = Iterate(orbit, dcr, dci, maxIter, out byte f);
+				if (smooth) frac[row] = f;
 			}
+		}
+
+		/// <summary>
+		/// Smooth-coloring fraction of a pixel that escaped at z. Past the escape |z| >= 2, so c in plain
+		/// double (reference + dc) is plenty accurate for the few extra iterations.
+		/// </summary>
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		private static byte EscapeFraction(ReferenceOrbit orbit, double zr, double zi, double dcr, double dci)
+		{
+			//Z(1) = 0^2 + C, so Z(1) is the reference point C as a double
+			return SmoothIter.Fraction(zr, zi, orbit.Zr[1] + dcr, orbit.Zi[1] + dci);
 		}
 
 		/// <summary>dc (imaginary) of a row: the same expression as the scalar loop, so the values match exactly.</summary>
@@ -242,10 +273,11 @@ namespace MtFract
 		/// <summary>One column, 8 pixels at a time with AVX-512 arithmetic (gathers done as two AVX2 gathers).</summary>
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
 		private static unsafe void Column512(ReferenceOrbit orbit, double dcr, int refRow, double stepY,
-			Span<int> counts, int maxIter)
+			Span<int> counts, Span<byte> frac, int maxIter)
 		{
 			const int L = 8;
 			int rows = counts.Length;
+			bool smooth = !frac.IsEmpty;
 			Vector512<double> two = Vector512.Create(2.0);
 			Vector512<double> four = Vector512.Create(4.0);
 			Vector512<double> vdcr = Vector512.Create(dcr);
@@ -317,7 +349,10 @@ namespace MtFract
 					{
 						int lane = System.Numerics.BitOperations.TrailingZeroCount(done);
 						done &= done - 1;
-						counts[laneRow[lane]] = (int)n.GetElement(lane);
+						int cnt = (int)n.GetElement(lane);
+						counts[laneRow[lane]] = cnt;
+						if (smooth && cnt < maxIter)
+							frac[laneRow[lane]] = EscapeFraction(orbit, zr.GetElement(lane), zi.GetElement(lane), dcr, dci.GetElement(lane));
 
 						dzr = dzr.WithElement(lane, 0.0);
 						dzi = dzi.WithElement(lane, 0.0);
@@ -349,10 +384,11 @@ namespace MtFract
 		/// </summary>
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
 		private static unsafe void Column512x2(ReferenceOrbit orbit, double dcr, int refRow, double stepY,
-			Span<int> counts, int maxIter)
+			Span<int> counts, Span<byte> frac, int maxIter)
 		{
 			const int L = 8;
 			int rows = counts.Length;
+			bool smooth = !frac.IsEmpty;
 			Vector512<double> two = Vector512.Create(2.0);
 			Vector512<double> four = Vector512.Create(4.0);
 			Vector512<double> vdcr = Vector512.Create(dcr);
@@ -442,7 +478,10 @@ namespace MtFract
 					{
 						int lane = System.Numerics.BitOperations.TrailingZeroCount(aDone);
 						aDone &= aDone - 1;
-						counts[aRow[lane]] = (int)aN.GetElement(lane);
+						int cnt = (int)aN.GetElement(lane);
+						counts[aRow[lane]] = cnt;
+						if (smooth && cnt < maxIter)
+							frac[aRow[lane]] = EscapeFraction(orbit, aZr.GetElement(lane), aZi.GetElement(lane), dcr, aDci.GetElement(lane));
 						aDzr = aDzr.WithElement(lane, 0.0);
 						aDzi = aDzi.WithElement(lane, 0.0);
 						aZr0 = aZr0.WithElement(lane, 0.0);
@@ -466,7 +505,10 @@ namespace MtFract
 					{
 						int lane = System.Numerics.BitOperations.TrailingZeroCount(bDone);
 						bDone &= bDone - 1;
-						counts[bRow[lane]] = (int)bN.GetElement(lane);
+						int cnt = (int)bN.GetElement(lane);
+						counts[bRow[lane]] = cnt;
+						if (smooth && cnt < maxIter)
+							frac[bRow[lane]] = EscapeFraction(orbit, bZr.GetElement(lane), bZi.GetElement(lane), dcr, bDci.GetElement(lane));
 						bDzr = bDzr.WithElement(lane, 0.0);
 						bDzi = bDzi.WithElement(lane, 0.0);
 						bZr0 = bZr0.WithElement(lane, 0.0);
@@ -493,10 +535,11 @@ namespace MtFract
 		/// <summary>One column, 4 pixels at a time with AVX2.</summary>
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
 		private static unsafe void Column256(ReferenceOrbit orbit, double dcr, int refRow, double stepY,
-			Span<int> counts, int maxIter)
+			Span<int> counts, Span<byte> frac, int maxIter)
 		{
 			const int L = 4;
 			int rows = counts.Length;
+			bool smooth = !frac.IsEmpty;
 			Vector256<double> two = Vector256.Create(2.0);
 			Vector256<double> four = Vector256.Create(4.0);
 			Vector256<double> vdcr = Vector256.Create(dcr);
@@ -558,7 +601,10 @@ namespace MtFract
 					{
 						int lane = System.Numerics.BitOperations.TrailingZeroCount(done);
 						done &= done - 1;
-						counts[laneRow[lane]] = (int)n.GetElement(lane);
+						int cnt = (int)n.GetElement(lane);
+						counts[laneRow[lane]] = cnt;
+						if (smooth && cnt < maxIter)
+							frac[laneRow[lane]] = EscapeFraction(orbit, zr.GetElement(lane), zi.GetElement(lane), dcr, dci.GetElement(lane));
 
 						dzr = dzr.WithElement(lane, 0.0);
 						dzi = dzi.WithElement(lane, 0.0);
