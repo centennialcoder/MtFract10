@@ -253,6 +253,19 @@ namespace MtFract
 			}
 		}
 
+		/// <summary>One column with the bilinear approximation (scalar per pixel; see BlaTable).</summary>
+		public static void ComputeColumn(BlaTable bla, int col, int refCol, int refRow,
+			double stepX, double stepY, Span<int> counts, Span<byte> frac, int maxIter)
+		{
+			double dcr = (col - refCol) * stepX;
+			bool smooth = !frac.IsEmpty;
+			for (int row = 0; row < counts.Length; row++)
+			{
+				counts[row] = bla.Iterate(dcr, RowDci(row, refRow, stepY), maxIter, out byte f);
+				if (smooth) frac[row] = f;
+			}
+		}
+
 		/// <summary>
 		/// Any set of points with the same real offset: point k is at reference + (dcr, dcis[k]).
 		/// Used for whole columns and for the anti-aliasing samples. When frac is not empty it also

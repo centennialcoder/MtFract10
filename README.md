@@ -13,6 +13,11 @@ zoom videos.
 - **Deep zoom by perturbation**: one reference point is iterated in arbitrary precision and every
   other pixel as a small difference from it in `double`, with rebasing to avoid glitches. This
   works down to widths of about 1e-290. Shallow views automatically use plain `double`.
+- **Bilinear approximation (BLA)** for very deep zooms: a table built from the reference orbit lets
+  a pixel skip many iterations at once while its difference from the reference is tiny. It pays
+  off well below about 1e-20; at shallower depths (such as 1e-11 with 65,536 iterations) it
+  skips almost nothing, so each render first tries it on 144 sample pixels and uses it only when
+  they skip at least 80% of their iterations. Otherwise the SIMD loops are used, unchanged.
 - **Optional GPU rendering** (DirectX 12 compute shader via ComputeSharp), for shallow views.
   It is off by default, because single precision is only accurate for shallow views.
 - **Smooth coloring**: fractional iteration counts, so colors blend between bands instead of
@@ -65,7 +70,7 @@ Or open `MtFract.sln` in Visual Studio. The `ColorMaps` folder is copied next to
 | Iteration limit | Depth drop-down on the toolbar |
 | Coordinates, size, render time, engine | Options > Parameters |
 | Color map and cycling | Options > Colors, File > Open Color Map |
-| Precision | Options > Precision > Double or Perturbation (deep zoom, default) |
+| Precision | Options > Precision > Double or Perturbation (deep zoom, default); Bilinear approximation (on by default, used only where it is faster) |
 | GPU / smooth coloring | Options > Use GPU, Options > Smooth coloring |
 | Save / open a picture's settings | File > Save Fractal, File > Open Fractal (`.mtfract`, a PNG saved by MtFract, or an old `.txt`) |
 | Save the picture | File > Save Image As, or File > Save Next Image (the series' next numbered file) |
@@ -105,7 +110,7 @@ Anti-aliasing and smooth coloring both reduce flicker and make the video compres
 
 | Option | Effect |
 |---|---|
-| `--bench [runs]` | Benchmark mode: renders fixed views (full set, zoomed, deep) with each engine, `runs` times each (default 5), checks that every engine gives identical iteration counts, and appends the results to `MtFract bench.txt` next to the exe |
+| `--bench [runs] [view]` | Benchmark mode: renders fixed views (full set, zoomed, deep, and deep121g: the 121G Seahorse view at 3828x1994 with 65,536 iterations, at most 2 timed runs) with each engine, `runs` times each (default 5), checks that every exact engine gives identical iteration counts, reports how many pixels BLA changes, and appends the results to `MtFract bench.txt` next to the exe. With a view name (`full`, `zoom`, `deep`, `deep121g`) only that view runs |
 | `--nogpu` | Keeps DirectX out of the process entirely |
 | `--fresh` | Starts at the whole set instead of the last rendered picture |
 | *file* | Opens a `.mtfract` file, a PNG saved by MtFract, or an old `.txt` file at startup |
@@ -117,6 +122,7 @@ Anti-aliasing and smooth coloring both reduce flicker and make the video compres
 | `MtFract/Plot.cs` | Render loop, pan/zoom, pixel buffer, choice of engine |
 | `MtFract/MandelSimd.cs` | AVX-512 / AVX2 `double` kernel |
 | `MtFract/MandelPerturb.cs` | Reference orbit and perturbation kernels (scalar, x4, x8, 2x8) |
+| `MtFract/Bla.cs` | Bilinear approximation table and its scalar perturbation loop |
 | `MtFract/MandelGpu.cs` | GPU compute shader (float and double) |
 | `MtFract/SmoothIter.cs` | Fractional iteration counts for smooth coloring |
 | `MtFract/FractalFile.cs` | `.mtfract` JSON format, `settings.json`, PNG text chunks, `.kfr`/`.par` export |

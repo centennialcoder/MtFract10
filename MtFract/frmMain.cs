@@ -103,14 +103,27 @@ namespace MtFract
 			//Each later phase of a view is compared pixel by pixel with that view's first phase.
 			//lanes: perturbation loop to use (MandelPerturb.ForceLanes: 1 scalar, 4 AVX2, 8 AVX-512, 16 AVX-512 2x8,
 			//0 best). The SIMD loops must match the scalar one exactly. Phases this machine can't run are skipped.
-			private static readonly (string view, eGpuMode mode, eDataType type, int lanes)[] _benchPhases =
+			//bla: bilinear approximation (not bit-identical, so its line reports how many pixels differ).
+			//deep121g: Mark's 121G Seahorse view (MandelPic2566.png) at its own size and iterations, see BENCH_121G.
+			private static readonly (string view, eGpuMode mode, eDataType type, int lanes, int bla)[] _benchPhases =
 			{
-				("full", eGpuMode.Off, eDataType.Double, 0), ("zoom", eGpuMode.Off, eDataType.Double, 0),
-				("full", eGpuMode.Always, eDataType.Double, 0), ("zoom", eGpuMode.Always, eDataType.Double, 0),
-				("full", eGpuMode.AlwaysDouble, eDataType.Double, 0), ("zoom", eGpuMode.AlwaysDouble, eDataType.Double, 0),
-				("deep", eGpuMode.Off, eDataType.Perturbation, 1), ("deep", eGpuMode.Off, eDataType.Perturbation, 4),
-				("deep", eGpuMode.Off, eDataType.Perturbation, 8), ("deep", eGpuMode.Off, eDataType.Perturbation, 16),
+				("full", eGpuMode.Off, eDataType.Double, 0, 0), ("zoom", eGpuMode.Off, eDataType.Double, 0, 0),
+				("full", eGpuMode.Always, eDataType.Double, 0, 0), ("zoom", eGpuMode.Always, eDataType.Double, 0, 0),
+				("full", eGpuMode.AlwaysDouble, eDataType.Double, 0, 0), ("zoom", eGpuMode.AlwaysDouble, eDataType.Double, 0, 0),
+				("deep", eGpuMode.Off, eDataType.Perturbation, 1, 0), ("deep", eGpuMode.Off, eDataType.Perturbation, 4, 0),
+				("deep", eGpuMode.Off, eDataType.Perturbation, 8, 0), ("deep", eGpuMode.Off, eDataType.Perturbation, 16, 0),
+				("deep", eGpuMode.Off, eDataType.Perturbation, 0, 1), ("deep", eGpuMode.Off, eDataType.Perturbation, 0, 2),
+				("deep121g", eGpuMode.Off, eDataType.Perturbation, 0, 0), ("deep121g", eGpuMode.Off, eDataType.Perturbation, 0, 1), ("deep121g", eGpuMode.Off, eDataType.Perturbation, 0, 2),
 			};
+
+			//Benchmark view 4 (deep121g): the last frame of Mark's Seahorse01 zoom (MandelPic2566.png, 28 Nov 2026),
+			//121G magnification, 65,536 iterations, at the picture's own 3828x1994. Slow without BLA, so it runs
+			//at most BENCH_121G_RUNS timed renders. Run it alone with:  MtFract.exe --bench 2 deep121g
+			private const string BENCH_121G_RE = "-0.749771784886510915299";
+			private const string BENCH_121G_IM = "0.02468144854426743927646";
+			private const double BENCH_121G_HEIGHT = 2.141162336730586E-11;
+			private const int BENCH_121G_WIDTH = 3828, BENCH_121G_PIC_HEIGHT = 1994, BENCH_121G_ITER = 65536;
+			private const int BENCH_121G_RUNS = 2;
 
 			//Options > Use GPU menu item
 			private ToolStripMenuItem _useGpuMenuItem;
@@ -120,6 +133,9 @@ namespace MtFract
 
 			//Options > Smooth coloring menu item
 			private ToolStripMenuItem _smoothMenuItem;
+
+			//Options > Precision > Bilinear approximation menu item
+			private ToolStripMenuItem _blaMenuItem;
 
 			//adaptive anti-aliasing (AA toolbar button) and Options > Anti-aliasing samples
 			private bool _aaOn;
@@ -278,6 +294,22 @@ namespace MtFract
 						_plot.Smooth = _smoothMenuItem.Checked;
 						_smoothMenuItem.CheckedChanged += smoothMenuItem_CheckedChanged;
 						optionsToolStripMenuItem.DropDownItems.Add(_smoothMenuItem);
+
+						//Options > Precision > Bilinear approximation: on by default (the benchmark phases set it themselves)
+						_blaMenuItem = new ToolStripMenuItem();
+						_blaMenuItem.Text = "Bilinear approximation (very deep zooms)";
+						_blaMenuItem.ToolTipText = "Perturbation skips most iterations of very deep views (below about 1e-20); " +
+							"used only where a quick sample shows it is faster";
+						_blaMenuItem.CheckOnClick = true;
+						_blaMenuItem.Checked = (Program.BenchRuns == 0);
+						_plot.UseBla = _blaMenuItem.Checked;
+						_blaMenuItem.CheckedChanged += (s, ev) =>
+						{
+							_plot.UseBla = _blaMenuItem.Checked;
+							Log.Info("Bilinear approximation: {0}", _blaMenuItem.Checked);
+						};
+						precisionToolStripMenuItem.DropDownItems.Add(new ToolStripSeparator());
+						precisionToolStripMenuItem.DropDownItems.Add(_blaMenuItem);
 
 						//progress in the title bar, updated once a second
 						var statusTimer = new System.Windows.Forms.Timer(this.components);
@@ -1332,6 +1364,7 @@ namespace MtFract
 						Gpu = _useGpuMenuItem.Checked,
 						Smooth = _smoothMenuItem.Checked,
 						AntiAlias = aaInfo(currentAa(), _plot.AaSamples),
+						Bla = _blaMenuItem.Checked,
 					};
 					string palette = FractalFile.ColorInfo.PaletteText(_colors.ColorMap);
 					f.Colors = new FractalFile.ColorInfo
@@ -1421,6 +1454,8 @@ namespace MtFract
 							_useGpuMenuItem.Checked = f.Render.Gpu;
 						_smoothMenuItem.Checked = f.Render.Smooth;
 						_plot.Smooth = f.Render.Smooth;
+						_blaMenuItem.Checked = f.Render.Bla ?? true;
+						_plot.UseBla = _blaMenuItem.Checked;
 						if (f.Render.AntiAlias != null)
 							setAaState(f.Render.AntiAlias.Enabled, f.Render.AntiAlias.Samples);
 					}
@@ -1904,7 +1939,7 @@ namespace MtFract
 						ms, _plot.LastEngine, _benchRendersDone == 0 ? " (warm-up)" : "");
 					_benchRendersDone++;
 
-					if (_benchTimesMs.Count < Program.BenchRuns)
+					if (_benchTimesMs.Count < benchRunsFor(_benchPhases[_benchPhase].view))
 					{
 						//render the same view again
 						_recalcAll = true;
@@ -1912,31 +1947,31 @@ namespace MtFract
 						return;
 					}
 
-					//phase done: write its line
+					//phase done: write its line (not for a phase only rendered to get past it, see --bench [runs] [view])
 					var phase = _benchPhases[_benchPhase];
-					string diff = "";
-					if (_benchCpuSnapshots.TryGetValue(phase.view, out int[][] firstSnapshot))
+					if (benchPhaseWanted(_benchPhase))
 					{
-						//compare with this view's first phase (CPU Double, or scalar perturbation for the deep view)
-						long diffs = _plot.CountDifferences(firstSnapshot);
-						double total = (double)picFractal.Width * picFractal.Height;
-						diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
-							"  differs from {0} {1} px ({2:0.000}%)", _benchSnapshotEngine[phase.view], diffs, 100.0 * diffs / total);
+						string diff = "";
+						if (_benchCpuSnapshots.TryGetValue(phase.view, out int[][] firstSnapshot))
+						{
+							//compare with this view's first phase (CPU Double, or scalar perturbation for the deep view)
+							long diffs = _plot.CountDifferences(firstSnapshot);
+							double total = (double)picFractal.Width * picFractal.Height;
+							diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
+								"  differs from {0} {1} px ({2:0.000}%)", _benchSnapshotEngine[phase.view], diffs, 100.0 * diffs / total);
+						}
+						else
+						{
+							_benchCpuSnapshots[phase.view] = _plot.SnapshotIterations();
+							_benchSnapshotEngine[phase.view] = "CPU " + phase.type +
+								(phase.type == eDataType.Perturbation ? " " + MandelPerturb.Description + (phase.bla == 2 ? " BLA forced" : phase.bla == 1 ? " BLA auto" : "") : "");
+						}
+						writeBenchResults(phase.view, diff);
 					}
-					else
-					{
-						_benchCpuSnapshots[phase.view] = _plot.SnapshotIterations();
-						_benchSnapshotEngine[phase.view] = "CPU " + phase.type +
-							(phase.type == eDataType.Perturbation ? " " + MandelPerturb.Description : "");
-					}
-					writeBenchResults(phase.view, diff);
 
-					//next phase (skip GPU phases when there's no GPU)
+					//next phase (skip GPU phases when there's no GPU, and views not asked for)
 					do { _benchPhase++; }
-					while (_benchPhase < _benchPhases.Length &&
-						((_benchPhases[_benchPhase].mode != eGpuMode.Off && !MandelGpu.IsAvailable) ||
-						 (_benchPhases[_benchPhase].lanes >= 8 && MandelPerturb.HardwareLanes < 8) ||
-						 (_benchPhases[_benchPhase].lanes == 4 && MandelPerturb.HardwareLanes < 4)));
+					while (_benchPhase < _benchPhases.Length && !benchPhaseWanted(_benchPhase));
 					if (_benchPhase >= _benchPhases.Length)
 					{
 						_benchTimer.Stop();
@@ -1948,11 +1983,18 @@ namespace MtFract
 					_plot.GpuMode = next.mode;
 					setDataType(next.type);
 					MandelPerturb.ForceLanes = next.lanes;
+					_plot.UseBla = next.bla != 0;
+					_plot.ForceBla = next.bla == 2;
 					_benchTimesMs.Clear();
 					_benchRendersDone = 0;
 					if (next.view != phase.view)
 					{
 						//new view (that first render is the phase's warm-up)
+						if (next.view == "deep121g")
+						{
+							startBench121G();
+							return;
+						}
 						MultiRect viewRect = next.view == "zoom" ? BENCH_ZOOM_RECT : next.view == "deep" ? BENCH_DEEP_RECT : _benchFullRect;
 						MultiRect copy = new MultiRect();
 						copy.Copy(viewRect);		//the plot changes the rectangle it is given
@@ -1970,6 +2012,48 @@ namespace MtFract
 					_benchTimer.Stop();
 					this.Close();
 				}
+			}
+
+			/// <summary>True if this machine can run the phase and its view was asked for (MtFract.exe --bench [runs] [view]).</summary>
+			private bool benchPhaseWanted(int idx)
+			{
+				var p = _benchPhases[idx];
+				if (p.mode != eGpuMode.Off && !MandelGpu.IsAvailable) return false;
+				if (p.lanes >= 8 && MandelPerturb.HardwareLanes < 8) return false;
+				if (p.lanes == 4 && MandelPerturb.HardwareLanes < 4) return false;
+				return Program.BenchView == null || string.Equals(p.view, Program.BenchView, StringComparison.OrdinalIgnoreCase);
+			}
+
+			/// <summary>Timed renders per phase: the slow 121G view runs fewer, a phase not asked for only its warm-up.</summary>
+			private int benchRunsFor(string view)
+			{
+				if (!benchPhaseWanted(_benchPhase)) return 0;
+				return view == "deep121g" ? Math.Min(Program.BenchRuns, BENCH_121G_RUNS) : Program.BenchRuns;
+			}
+
+			/// <summary>Sets up and starts the 121G view (picture size and iterations of MandelPic2566.png).</summary>
+			private void startBench121G()
+			{
+				//the picture's own size even if it is bigger than this screen (setPictureSize would shrink it);
+				//the result line shows the size actually used
+				if (this.WindowState != FormWindowState.Normal)
+					this.WindowState = FormWindowState.Normal;
+				this.ClientSize = new Size(BENCH_121G_WIDTH, picFractal.Top + BENCH_121G_PIC_HEIGHT);
+				setIterations(BENCH_121G_ITER);
+				Rectangle pr = _plot.PlotRect;
+				double height = BENCH_121G_HEIGHT;
+				double width = height * pr.Width / pr.Height;
+				BigFloat.TryParseCulture(BENCH_121G_RE, out BigFloat cRe);
+				BigFloat.TryParseCulture(BENCH_121G_IM, out BigFloat cIm);
+				MultiRect rect = new MultiRect();
+				rect.x0B = cRe - BigFloat.FromDouble(width / 2.0);
+				rect.y0B = cIm + BigFloat.FromDouble(height / 2.0);
+				rect.width = width;
+				rect.height = height;
+				Log.Info("Bench deep121g: {0}x{1}, {2} iterations", pr.Width, pr.Height, BENCH_121G_ITER);
+				resetPanRect();
+				_plot.ForceTotalRecalc();
+				_plot.ResetPlotBoundary(rect);
 			}
 
 			private void writeBenchResults(string viewName, string diff)

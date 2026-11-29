@@ -68,6 +68,8 @@ namespace MtFract
 			public bool Gpu { get; set; }
 			public bool Smooth { get; set; }
 			public AntiAliasInfo AntiAlias { get; set; }
+			/// <summary>Bilinear approximation for perturbation (null in older files: on).</summary>
+			public bool? Bla { get; set; }
 		}
 
 		public class ColorInfo

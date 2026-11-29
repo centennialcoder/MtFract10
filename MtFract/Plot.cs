@@ -153,6 +153,10 @@ namespace MtFract
 			public const double MIN_PIXEL_STEP = 1e-290;
 			private ReferenceOrbit _refOrbit;			//reference orbit of the last perturbation render (reused if the view didn't move)
 			private bool _usePerturbation;			//this render uses perturbation
+			private bool _useBla = true;			//use the bilinear approximation with perturbation (where it pays)
+			private bool _forceBla;					//use it even where it doesn't pay (benchmark)
+			private BlaTable _bla;					//BLA table used by this render (null if off or not worth it here)
+			private BlaTable _blaTable;				//last table built (kept even when not used, so it isn't rebuilt)
 			private double _pixStepX, _pixStepY;		//distance between pixels in double (iterStep comes from decimal, 0 when deep)
 
 			//flags and status
@@ -317,6 +321,26 @@ namespace MtFract
 			{
 				get { return _smooth; }
 				set { _smooth = value; }
+			}
+
+			/// <summary>
+			/// Bilinear approximation (Bla.cs) for perturbation renders: skips most iterations of deep pixels.
+			/// The counts can differ from plain perturbation in a few pixels.
+			/// </summary>
+			public bool UseBla
+			{
+				get { return _useBla; }
+				set { _useBla = value; }
+			}
+
+			/// <summary>
+			/// With UseBla: use the table even where the sample pixels show it skips little (BlaTable.MinSkipFraction).
+			/// For the benchmark, which times the BLA loop itself.
+			/// </summary>
+			public bool ForceBla
+			{
+				get { return _forceBla; }
+				set { _forceBla = value; }
 			}
 
 			/// <summary>
@@ -1211,6 +1235,10 @@ namespace MtFract
 					}
 					double pertStepX = _pixStepX;
 					double pertStepY = _pixStepY;
+					BlaTable bla = null;
+					if (_usePerturbation)
+						bla = PrepareBla(orbit);
+					_bla = bla;
 
 					//GPU: render the whole picture at once (falls back to the CPU below if it can't)
 					bool gpuDone = false;
@@ -1247,9 +1275,14 @@ namespace MtFract
 					if (!gpuDone)
 					{
 					if (_usePerturbation)
-						_lastEngine = string.Format("CPU perturbation {4} (reference {0:#,0} iter{1}, {2} bits, {3:0} ms)",
+						_lastEngine = string.Format("CPU perturbation {4} (reference {0:#,0} iter{1}, {2} bits, {3:0} ms{5})",
 							orbit.Length - 1, orbit.ReferenceInSet ? " in set" : " escaped", orbit.PrecisionBits,
-							orbit.ComputeTime.TotalMilliseconds, MandelPerturb.Description);
+							orbit.ComputeTime.TotalMilliseconds,
+							bla != null ? "BLA scalar" : MandelPerturb.Description,
+							bla != null ? string.Format(", BLA {0} levels {1:0} ms, samples skip {2:0}%", bla.Levels,
+								bla.BuildTime.TotalMilliseconds, 100.0 * bla.SampleSkipFraction) :
+							_useBla && _blaTable != null && ReferenceEquals(_blaTable.Orbit, orbit) ?
+								string.Format(", BLA not used: samples skip {0:0}%", 100.0 * _blaTable.SampleSkipFraction) : "");
 					else if (_dataType == eDataType.Double || _dataType == eDataType.Perturbation)
 						_lastEngine = "CPU " + MandelSimd.Description;
 					else
@@ -1266,7 +1299,10 @@ namespace MtFract
 						{
 							int[] column = new int[height];
 							byte[] frac = smooth ? new byte[height] : null;
-							MandelPerturb.ComputeColumn(orbit, col, refCol, refRow, pertStepX, pertStepY, column, frac, _numIterations);
+							if (bla != null)
+								MandelPerturb.ComputeColumn(bla, col, refCol, refRow, pertStepX, pertStepY, column, frac, _numIterations);
+							else
+								MandelPerturb.ComputeColumn(orbit, col, refCol, refRow, pertStepX, pertStepY, column, frac, _numIterations);
 							nextPlot[col] = column;
 							nextFrac[col] = frac;
 						}
@@ -1396,6 +1432,39 @@ namespace MtFract
 					_refOrbit = orbit;
 				}
 				return orbit;
+			}
+
+			/// <summary>
+			/// BLA table for this render's orbit (null when BLA is off or the orbit can't have one), reusing the last
+			/// table if it was built for the same orbit and picture size. Pixels (and AA samples, half a pixel further)
+			/// are at most (W/2 + 1, H/2 + 1) pixels from the reference.
+			/// </summary>
+			private BlaTable PrepareBla(ReferenceOrbit orbit)
+			{
+				if (!_useBla || orbit == null)
+					return null;
+				double maxDc = Math.Sqrt(Math.Pow((PlotRect.Width / 2 + 1) * _pixStepX, 2) +
+					Math.Pow((PlotRect.Height / 2 + 1) * _pixStepY, 2));
+				BlaTable t = _blaTable;
+				if (t == null || !t.Matches(orbit, maxDc))
+				{
+					_blaTable = null;
+					t = BlaTable.Build(orbit, maxDc);
+					if (t == null)
+					{
+						Log.Info("BLA off for this orbit ({0:#,0} points)", orbit.Length);
+						return null;
+					}
+					//worth it? (the decision is kept with the table: same orbit and size, same sample pixels)
+					var watch = System.Diagnostics.Stopwatch.StartNew();
+					t.SampleSkipFraction = t.SkipFraction(PlotRect.Width, PlotRect.Height, PlotRect.Width / 2, PlotRect.Height / 2,
+						_pixStepX, _pixStepY, _numIterations);
+					Log.Info("BLA table: {0} levels, max |dc| {1:G3}, built in {2:0} ms; sample pixels skip {3:0.0}% of their iterations ({4:0} ms){5}",
+						t.Levels, maxDc, t.BuildTime.TotalMilliseconds, 100.0 * t.SampleSkipFraction, watch.Elapsed.TotalMilliseconds,
+						t.SampleSkipFraction >= BlaTable.MinSkipFraction ? "" : ": not used, the SIMD loop is faster here");
+					_blaTable = t;
+				}
+				return (_forceBla || t.SampleSkipFraction >= BlaTable.MinSkipFraction) ? t : null;
 			}
 
 			[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -1656,6 +1725,7 @@ namespace MtFract
 					offs[i] = (i + 0.5) / S - 0.5;		//sample centers inside the pixel, -0.5 .. 0.5
 				bool pert = _usePerturbation && _refOrbit != null;
 				ReferenceOrbit orbit = _refOrbit;
+				BlaTable bla = (_bla != null && ReferenceEquals(_bla.Orbit, orbit)) ? _bla : null;
 				int refCol = w / 2, refRow = h / 2;		//same reference pixel as the render
 				double sx = _pixStepX, sy = _pixStepY;
 				int maxIt = _numIterations;
@@ -1697,7 +1767,10 @@ namespace MtFract
 									ys[k * ny + jj] = pert ? -(row - refRow + oy) * sy : _rowY[row] - oy * sy;
 								}
 							}
-							if (pert)
+							if (pert && bla != null)
+								bla.ComputePoints((col - refCol + offs[i]) * sx, ys.AsSpan(0, pts),
+									cnts.AsSpan(0, pts), fr.AsSpan(0, pts), maxIt);
+							else if (pert)
 								MandelPerturb.ComputePoints(orbit, (col - refCol + offs[i]) * sx, ys.AsSpan(0, pts),
 									cnts.AsSpan(0, pts), fr.AsSpan(0, pts), maxIt);
 							else

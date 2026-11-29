@@ -32,6 +32,9 @@ namespace MtFract
 		/// </summary>
 		public static int BenchRuns = 0;
 
+		/// <summary>Only this benchmark view (MtFract.exe --bench [runs] [view]), or null for all of them.</summary>
+		public static string BenchView = null;
+
 		/// <summary>Start at the whole set instead of the last rendered picture (MtFract.exe --fresh).</summary>
 		public static bool Fresh = false;
 
@@ -56,7 +59,13 @@ namespace MtFract
 				{
 					BenchRuns = 5;
 					if (i + 1 < args.Length && int.TryParse(args[i + 1], out int runs) && runs > 0)
+					{
 						BenchRuns = runs;
+						i++;
+					}
+					//optional view name: run only that view's phases (full, zoom, deep, deep121g)
+					if (i + 1 < args.Length && !args[i + 1].StartsWith("--") && !System.IO.File.Exists(args[i + 1]))
+						BenchView = args[++i];
 				}
 			}
 
