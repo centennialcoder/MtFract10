@@ -144,6 +144,258 @@ namespace MtFract
 			}
 		}
 
+		//perturbation buffers (kept between renders; the orbit is re-uploaded only for a new orbit)
+		private static ReferenceOrbit _gpuOrbit;
+		private static ReadOnlyBuffer<double> _orbitZr, _orbitZi;
+		private static ReadOnlyBuffer<double> _pertDcr, _pertDci;
+		private static ReadWriteBuffer<double> _pertDr, _pertDi;
+		private static ReadWriteBuffer<int> _pertM, _pertN, _pertActive;
+
+		/// <summary>Longest reference orbit uploaded to the GPU (16 bytes per point, so 128 MB).</summary>
+		public const int MAX_GPU_ORBIT = 1 << 23;
+
+		/// <summary>Wanted time of one perturbation dispatch (well under the 2 s watchdog, short enough to pause).</summary>
+		private const double PERTURB_DISPATCH_MS = 150;
+
+		/// <summary>Number of dispatches and the last chunk size of the last perturbation render (for the log).</summary>
+		public static string LastPerturbInfo { get; private set; } = "";
+
+		/// <summary>
+		/// Deep view by perturbation, in double, every pixel on the GPU: pixel (col, row) is at
+		/// reference + (dcrs[col], dcis[row]). counts[row * width + col] gets its count; if escZr/escZi are given
+		/// they get z at the escape (for the smooth-coloring fraction). Same arithmetic as MandelPerturb.Iterate.
+		/// Pixel state stays on the GPU, and each dispatch runs every unfinished pixel for a chunk of iterations
+		/// sized to take about PERTURB_DISPATCH_MS, so the whole picture is in flight yet no dispatch trips the watchdog.
+		/// Returns false if there's no GPU, it fails, or shouldStop() returns true.
+		/// </summary>
+		public static bool TryRenderPerturbation(ReferenceOrbit orbit, double[] dcrs, double[] dcis, int maxIter,
+			int[] counts, double[] escZr, double[] escZi, Func<bool> shouldStop)
+		{
+			Initialize();
+			if (_device == null || !_device.IsDoublePrecisionSupportAvailable() || orbit.Length < 2 || orbit.Length > MAX_GPU_ORBIT)
+				return false;
+			int width = dcrs.Length, height = dcis.Length, total = width * height;
+			lock (_lock)
+			{
+				try
+				{
+					var watch = System.Diagnostics.Stopwatch.StartNew();
+					if (!ReferenceEquals(_gpuOrbit, orbit))
+					{
+						_gpuOrbit = null;
+						_orbitZr?.Dispose();
+						_orbitZi?.Dispose();
+						_orbitZr = _device.AllocateReadOnlyBuffer<double>(orbit.Zr.AsSpan(0, orbit.Length));
+						_orbitZi = _device.AllocateReadOnlyBuffer<double>(orbit.Zi.AsSpan(0, orbit.Length));
+						_gpuOrbit = orbit;
+					}
+					Realloc(ref _pertDcr, width);
+					Realloc(ref _pertDci, height);
+					Realloc(ref _pertDr, total);
+					Realloc(ref _pertDi, total);
+					Realloc(ref _pertM, total);
+					Realloc(ref _pertN, total);
+					Realloc(ref _pertActive, 1);
+					Realloc(ref _countsBuffer, total);
+					_pertDcr.CopyFrom(dcrs);
+					_pertDci.CopyFrom(dcis);
+					_device.For(width, height, new PerturbInitShader(_countsBuffer, _pertDr, _pertDi, _pertM, _pertN, width));
+
+					//iterations per dispatch: start small, then aim at PERTURB_DISPATCH_MS per dispatch
+					int chunk = 64;
+					int[] active = new int[1];
+					int[] zero = new int[1];
+					int dispatches = 0;
+					while (true)
+					{
+						if (shouldStop != null && shouldStop())
+							return false;
+						_pertActive.CopyFrom(zero);
+						var t = System.Diagnostics.Stopwatch.StartNew();
+						_device.For(width, height, new PerturbDoubleShader(_countsBuffer, _pertDr, _pertDi, _pertM, _pertN, _pertActive,
+							_orbitZr, _orbitZi, _pertDcr, _pertDci, width, orbit.Length - 1, maxIter, chunk));
+						_pertActive.CopyTo(active);
+						double ms = t.Elapsed.TotalMilliseconds;
+						dispatches++;
+						if (active[0] == 0)
+							break;
+						double scale = Math.Clamp(PERTURB_DISPATCH_MS / Math.Max(ms, 1.0), 0.5, 4.0);
+						chunk = (int)Math.Clamp(chunk * scale, 16, 1 << 20);
+					}
+
+					_countsBuffer.CopyTo(counts.AsSpan(0, total));
+					if (escZr != null) _pertDr.CopyTo(escZr.AsSpan(0, total));
+					if (escZi != null) _pertDi.CopyTo(escZi.AsSpan(0, total));
+					LastPerturbInfo = string.Format("{0} dispatches, last chunk {1:#,0} iter", dispatches, chunk);
+					Log.Info("GPU perturbation: {0}, {1:0} ms", LastPerturbInfo, watch.Elapsed.TotalMilliseconds);
+					return true;
+				}
+				catch (Exception ex)
+				{
+					cErrlog.Log(ex);
+					Log.Info("GPU perturbation failed: {0}", ex.Message);
+					return false;
+				}
+			}
+		}
+
+		//float perturbation: one set of buffers for the whole picture, one for point lists (AA samples)
+		private static ReferenceOrbit _gpuOrbitF;
+		private static ReadOnlyBuffer<float> _orbitZrF, _orbitZiF;
+
+		private sealed class FloatJob
+		{
+			public ReadOnlyBuffer<float> Dcr, Dci;
+			public ReadWriteBuffer<float> Dr, Di;
+			public ReadWriteBuffer<int> M, N, Counts;
+		}
+		private static readonly FloatJob _imageJob = new FloatJob(), _pointJob = new FloatJob();
+
+		/// <summary>
+		/// Smallest pixel spacing for the float perturbation shader. Float's exponent ends near 1e-38 (and GPUs flush
+		/// smaller values to 0), so the deltas need some room above that.
+		/// </summary>
+		public const double MIN_FLOAT_PERTURB_STEP = 1e-30;
+
+		private const int POINT_ROW_WIDTH = 4096;
+		/// <summary>Points per TryComputePointsFloat call (POINT_ROW_WIDTH x 1024). Callers pass arrays of this length.</summary>
+		public const int POINT_BATCH = POINT_ROW_WIDTH * 1024;
+
+		/// <summary>
+		/// Same as TryRenderPerturbation, with the reference orbit, dc and the deltas in float: consumer GPUs run
+		/// float about 64x faster than double. Perturbation only needs relative precision in the deltas, which float
+		/// has (24 bits). The counts differ from the double loops only in chaotic pixels (see plan.md part 5).
+		/// </summary>
+		public static bool TryRenderPerturbationFloat(ReferenceOrbit orbit, double[] dcrs, double[] dcis, int maxIter,
+			int[] counts, double[] escZr, double[] escZi, Func<bool> shouldStop)
+		{
+			int width = dcrs.Length, height = dcis.Length, total = width * height;
+			float[] dcrF = new float[width], dciF = new float[height];
+			for (int i = 0; i < width; i++) dcrF[i] = (float)dcrs[i];
+			for (int i = 0; i < height; i++) dciF[i] = (float)dcis[i];
+			float[] fr = escZr != null ? new float[total] : null;
+			float[] fi = escZi != null ? new float[total] : null;
+			if (!RunFloat(_imageJob, orbit, dcrF, dciF, width, height, 0, total, maxIter, counts, fr, fi, shouldStop, "picture"))
+				return false;
+			if (fr != null)
+				for (int i = 0; i < total; i++)
+				{
+					escZr[i] = fr[i];
+					escZi[i] = fi[i];
+				}
+			return true;
+		}
+
+		/// <summary>
+		/// Float perturbation for a list of points: point k is at reference + (dcr[k], dci[k]), k &lt; n.
+		/// All arrays must have POINT_BATCH elements. escZr/escZi (optional) get z at the escape.
+		/// </summary>
+		public static bool TryComputePointsFloat(ReferenceOrbit orbit, float[] dcr, float[] dci, int n, int maxIter,
+			int[] counts, float[] escZr, float[] escZi, Func<bool> shouldStop)
+		{
+			if (n <= 0) return true;
+			if (dcr.Length != POINT_BATCH || dci.Length != POINT_BATCH || counts.Length != POINT_BATCH)
+				throw new ArgumentException("arrays must have POINT_BATCH elements");
+			int rows = (n + POINT_ROW_WIDTH - 1) / POINT_ROW_WIDTH;
+			return RunFloat(_pointJob, orbit, dcr, dci, POINT_ROW_WIDTH, rows, 1, n, maxIter, counts, escZr, escZi, shouldStop, "points");
+		}
+
+		/// <summary>
+		/// Runs the float shader over a width x height grid. pointMode 0: pixel (col, row) has dc (dcr[col], dci[row]);
+		/// pointMode 1: thread k = row * width + col (k &lt; n) has dc (dcr[k], dci[k]).
+		/// </summary>
+		private static bool RunFloat(FloatJob job, ReferenceOrbit orbit, float[] dcr, float[] dci, int width, int height,
+			int pointMode, int n, int maxIter, int[] counts, float[] escZr, float[] escZi, Func<bool> shouldStop, string what)
+		{
+			Initialize();
+			if (_device == null || orbit.Length < 2 || orbit.Length > MAX_GPU_ORBIT)
+				return false;
+			int cells = pointMode == 0 ? width * height : dcr.Length;		//buffer sizes (a point job always uses POINT_BATCH)
+			lock (_lock)
+			{
+				try
+				{
+					var watch = System.Diagnostics.Stopwatch.StartNew();
+					if (!ReferenceEquals(_gpuOrbitF, orbit))
+					{
+						_gpuOrbitF = null;
+						_orbitZrF?.Dispose();
+						_orbitZiF?.Dispose();
+						float[] zr = new float[orbit.Length], zi = new float[orbit.Length];
+						for (int i = 0; i < orbit.Length; i++)
+						{
+							zr[i] = (float)orbit.Zr[i];
+							zi[i] = (float)orbit.Zi[i];
+						}
+						_orbitZrF = _device.AllocateReadOnlyBuffer<float>(zr);
+						_orbitZiF = _device.AllocateReadOnlyBuffer<float>(zi);
+						_gpuOrbitF = orbit;
+					}
+					Realloc(ref job.Dcr, dcr.Length);
+					Realloc(ref job.Dci, dci.Length);
+					Realloc(ref job.Dr, cells);
+					Realloc(ref job.Di, cells);
+					Realloc(ref job.M, cells);
+					Realloc(ref job.N, cells);
+					Realloc(ref job.Counts, cells);
+					Realloc(ref _pertActive, 1);
+					job.Dcr.CopyFrom(dcr);
+					job.Dci.CopyFrom(dci);
+					_device.For(width, height, new PerturbInitFloatShader(job.Counts, job.Dr, job.Di, job.M, job.N, width));
+
+					//iterations per dispatch: start small, then aim at PERTURB_DISPATCH_MS per dispatch
+					int chunk = 256;
+					int[] active = new int[1];
+					int[] zero = new int[1];
+					int dispatches = 0;
+					while (true)
+					{
+						if (shouldStop != null && shouldStop())
+							return false;
+						_pertActive.CopyFrom(zero);
+						var t = System.Diagnostics.Stopwatch.StartNew();
+						_device.For(width, height, new PerturbFloatShader(job.Counts, job.Dr, job.Di, job.M, job.N, _pertActive,
+							_orbitZrF, _orbitZiF, job.Dcr, job.Dci, width, orbit.Length - 1, maxIter, chunk, pointMode, n));
+						_pertActive.CopyTo(active);
+						double ms = t.Elapsed.TotalMilliseconds;
+						dispatches++;
+						if (active[0] == 0)
+							break;
+						double scale = Math.Clamp(PERTURB_DISPATCH_MS / Math.Max(ms, 1.0), 0.5, 4.0);
+						chunk = (int)Math.Clamp(chunk * scale, 16, 1 << 20);
+					}
+
+					job.Counts.CopyTo(counts.AsSpan(0, cells));
+					if (escZr != null) job.Dr.CopyTo(escZr.AsSpan(0, cells));
+					if (escZi != null) job.Di.CopyTo(escZi.AsSpan(0, cells));
+					LastPerturbInfo = string.Format("{0} dispatches, last chunk {1:#,0} iter", dispatches, chunk);
+					Log.Info("GPU perturbation (float, {0}): {1:#,0} points, {2}, {3:0} ms", what, n, LastPerturbInfo,
+						watch.Elapsed.TotalMilliseconds);
+					return true;
+				}
+				catch (Exception ex)
+				{
+					cErrlog.Log(ex);
+					Log.Info("GPU float perturbation failed: {0}", ex.Message);
+					return false;
+				}
+			}
+		}
+
+		private static void Realloc<T>(ref ReadOnlyBuffer<T> buffer, int length) where T : unmanaged
+		{
+			if (buffer != null && buffer.Length == length) return;
+			buffer?.Dispose();
+			buffer = _device.AllocateReadOnlyBuffer<T>(length);
+		}
+
+		private static void Realloc<T>(ref ReadWriteBuffer<T> buffer, int length) where T : unmanaged
+		{
+			if (buffer != null && buffer.Length == length) return;
+			buffer?.Dispose();
+			buffer = _device.AllocateReadWriteBuffer<T>(length);
+		}
+
 		private static bool TryRenderDouble(double[] xs, double[] ys, int maxIter, int[] counts, Func<bool> shouldStop)
 		{
 			if (!_device.IsDoublePrecisionSupportAvailable()) return false;
@@ -252,6 +504,318 @@ namespace MtFract
 				cnt++;
 			}
 			counts[row * width + col] = cnt;
+		}
+	}
+
+	/// <summary>Perturbation start state: d = 0, m = 0, n = 0, count 0 (= still running).</summary>
+	[ThreadGroupSize(DefaultThreadGroupSizes.XY)]
+	[GeneratedComputeShaderDescriptor]
+	[RequiresDoublePrecisionSupport]
+	internal readonly partial struct PerturbInitShader : IComputeShader
+	{
+		private readonly ReadWriteBuffer<int> counts;
+		private readonly ReadWriteBuffer<double> dr;
+		private readonly ReadWriteBuffer<double> di;
+		private readonly ReadWriteBuffer<int> ms;
+		private readonly ReadWriteBuffer<int> ns;
+		private readonly int width;
+
+		public PerturbInitShader(ReadWriteBuffer<int> counts, ReadWriteBuffer<double> dr, ReadWriteBuffer<double> di,
+			ReadWriteBuffer<int> ms, ReadWriteBuffer<int> ns, int width)
+		{
+			this.counts = counts;
+			this.dr = dr;
+			this.di = di;
+			this.ms = ms;
+			this.ns = ns;
+			this.width = width;
+		}
+
+		public void Execute()
+		{
+			int idx = ThreadIds.Y * width + ThreadIds.X;
+			counts[idx] = 0;
+			dr[idx] = 0.0;
+			di[idx] = 0.0;
+			ms[idx] = 0;
+			ns[idx] = 0;
+		}
+	}
+
+	/// <summary>
+	/// Up to `chunk` perturbation iterations for every unfinished pixel, continuing from the state in the buffers.
+	/// The same operations in the same order as MandelPerturb.Iterate (d = 2 Z d + d^2 + dc, escape, maxIter, rebase).
+	/// A finished pixel gets its count, and dr/di then hold z at the escape. Pixels still running add 1 to active[0].
+	/// </summary>
+	[ThreadGroupSize(DefaultThreadGroupSizes.XY)]
+	[GeneratedComputeShaderDescriptor]
+	[RequiresDoublePrecisionSupport]
+	[CompileOptions(CompileOptions.IeeeStrictness | CompileOptions.OptimizationLevel3)]
+	internal readonly partial struct PerturbDoubleShader : IComputeShader
+	{
+		private readonly ReadWriteBuffer<int> counts;
+		private readonly ReadWriteBuffer<double> dr;
+		private readonly ReadWriteBuffer<double> di;
+		private readonly ReadWriteBuffer<int> ms;
+		private readonly ReadWriteBuffer<int> ns;
+		private readonly ReadWriteBuffer<int> active;
+		private readonly ReadOnlyBuffer<double> zrs;
+		private readonly ReadOnlyBuffer<double> zis;
+		private readonly ReadOnlyBuffer<double> dcrs;
+		private readonly ReadOnlyBuffer<double> dcis;
+		private readonly int width;
+		private readonly int last;
+		private readonly int maxIter;
+		private readonly int chunk;
+
+		public PerturbDoubleShader(ReadWriteBuffer<int> counts, ReadWriteBuffer<double> dr, ReadWriteBuffer<double> di,
+			ReadWriteBuffer<int> ms, ReadWriteBuffer<int> ns, ReadWriteBuffer<int> active,
+			ReadOnlyBuffer<double> zrs, ReadOnlyBuffer<double> zis, ReadOnlyBuffer<double> dcrs, ReadOnlyBuffer<double> dcis,
+			int width, int last, int maxIter, int chunk)
+		{
+			this.counts = counts;
+			this.dr = dr;
+			this.di = di;
+			this.ms = ms;
+			this.ns = ns;
+			this.active = active;
+			this.zrs = zrs;
+			this.zis = zis;
+			this.dcrs = dcrs;
+			this.dcis = dcis;
+			this.width = width;
+			this.last = last;
+			this.maxIter = maxIter;
+			this.chunk = chunk;
+		}
+
+		public void Execute()
+		{
+			int col = ThreadIds.X;
+			int row = ThreadIds.Y;
+			int idx = row * width + col;
+			if (counts[idx] != 0)
+				return;
+
+			double dcr = dcrs[col];
+			double dci = dcis[row];
+			double dzr = dr[idx];
+			double dzi = di[idx];
+			int m = ms[idx];
+			int n = ns[idx];
+
+			for (int k = 0; k < chunk; k++)
+			{
+				double zr0 = zrs[m];
+				double zi0 = zis[m];
+				double ndr = 2.0 * (zr0 * dzr - zi0 * dzi) + (dzr * dzr - dzi * dzi) + dcr;
+				double ndi = 2.0 * (zr0 * dzi + zi0 * dzr) + 2.0 * dzr * dzi + dci;
+				dzr = ndr;
+				dzi = ndi;
+				m++;
+				n++;
+
+				double zr = zrs[m] + dzr;
+				double zi = zis[m] + dzi;
+				double mag = zr * zr + zi * zi;
+
+				if (n >= maxIter)
+				{
+					counts[idx] = maxIter;
+					return;
+				}
+				if (mag >= 4.0)
+				{
+					counts[idx] = n;
+					dr[idx] = zr;
+					di[idx] = zi;
+					return;
+				}
+				if (mag < dzr * dzr + dzi * dzi || m == last)
+				{
+					dzr = zr;
+					dzi = zi;
+					m = 0;
+				}
+			}
+
+			dr[idx] = dzr;
+			di[idx] = dzi;
+			ms[idx] = m;
+			ns[idx] = n;
+			Hlsl.InterlockedAdd(ref active[0], 1);
+		}
+	}
+
+	/// <summary>Float perturbation start state (see PerturbInitShader).</summary>
+	[ThreadGroupSize(DefaultThreadGroupSizes.XY)]
+	[GeneratedComputeShaderDescriptor]
+	internal readonly partial struct PerturbInitFloatShader : IComputeShader
+	{
+		private readonly ReadWriteBuffer<int> counts;
+		private readonly ReadWriteBuffer<float> dr;
+		private readonly ReadWriteBuffer<float> di;
+		private readonly ReadWriteBuffer<int> ms;
+		private readonly ReadWriteBuffer<int> ns;
+		private readonly int width;
+
+		public PerturbInitFloatShader(ReadWriteBuffer<int> counts, ReadWriteBuffer<float> dr, ReadWriteBuffer<float> di,
+			ReadWriteBuffer<int> ms, ReadWriteBuffer<int> ns, int width)
+		{
+			this.counts = counts;
+			this.dr = dr;
+			this.di = di;
+			this.ms = ms;
+			this.ns = ns;
+			this.width = width;
+		}
+
+		public void Execute()
+		{
+			int idx = ThreadIds.Y * width + ThreadIds.X;
+			counts[idx] = 0;
+			dr[idx] = 0.0f;
+			di[idx] = 0.0f;
+			ms[idx] = 0;
+			ns[idx] = 0;
+		}
+	}
+
+	/// <summary>
+	/// PerturbDoubleShader in float (orbit, dc and deltas). pointMode 0: thread (col, row) is pixel (col, row) with
+	/// dc (dcrs[col], dcis[row]); pointMode 1: thread idx = row * width + col is point idx with dc (dcrs[idx], dcis[idx]),
+	/// and threads from count on do nothing.
+	/// </summary>
+	[ThreadGroupSize(DefaultThreadGroupSizes.XY)]
+	[GeneratedComputeShaderDescriptor]
+	internal readonly partial struct PerturbFloatShader : IComputeShader
+	{
+		private readonly ReadWriteBuffer<int> counts;
+		private readonly ReadWriteBuffer<float> dr;
+		private readonly ReadWriteBuffer<float> di;
+		private readonly ReadWriteBuffer<int> ms;
+		private readonly ReadWriteBuffer<int> ns;
+		private readonly ReadWriteBuffer<int> active;
+		private readonly ReadOnlyBuffer<float> zrs;
+		private readonly ReadOnlyBuffer<float> zis;
+		private readonly ReadOnlyBuffer<float> dcrs;
+		private readonly ReadOnlyBuffer<float> dcis;
+		private readonly int width;
+		private readonly int last;
+		private readonly int maxIter;
+		private readonly int chunk;
+		private readonly int pointMode;
+		private readonly int count;
+
+		public PerturbFloatShader(ReadWriteBuffer<int> counts, ReadWriteBuffer<float> dr, ReadWriteBuffer<float> di,
+			ReadWriteBuffer<int> ms, ReadWriteBuffer<int> ns, ReadWriteBuffer<int> active,
+			ReadOnlyBuffer<float> zrs, ReadOnlyBuffer<float> zis, ReadOnlyBuffer<float> dcrs, ReadOnlyBuffer<float> dcis,
+			int width, int last, int maxIter, int chunk, int pointMode, int count)
+		{
+			this.counts = counts;
+			this.dr = dr;
+			this.di = di;
+			this.ms = ms;
+			this.ns = ns;
+			this.active = active;
+			this.zrs = zrs;
+			this.zis = zis;
+			this.dcrs = dcrs;
+			this.dcis = dcis;
+			this.width = width;
+			this.last = last;
+			this.maxIter = maxIter;
+			this.chunk = chunk;
+			this.pointMode = pointMode;
+			this.count = count;
+		}
+
+		public void Execute()
+		{
+			int col = ThreadIds.X;
+			int row = ThreadIds.Y;
+			int idx = row * width + col;
+			if (idx >= count)
+				return;
+			if (counts[idx] != 0)
+				return;
+
+			float dcr = 0.0f;
+			float dci = 0.0f;
+			if (pointMode == 0)
+			{
+				dcr = dcrs[col];
+				dci = dcis[row];
+			}
+			else
+			{
+				dcr = dcrs[idx];
+				dci = dcis[idx];
+			}
+			float dzr = dr[idx];
+			float dzi = di[idx];
+			int m = ms[idx];
+			int n = ns[idx];
+
+			for (int k = 0; k < chunk; k++)
+			{
+				float zr0 = zrs[m];
+				float zi0 = zis[m];
+				float ndr = 2.0f * (zr0 * dzr - zi0 * dzi) + (dzr * dzr - dzi * dzi) + dcr;
+				float ndi = 2.0f * (zr0 * dzi + zi0 * dzr) + 2.0f * dzr * dzi + dci;
+				dzr = ndr;
+				dzi = ndi;
+				m++;
+				n++;
+
+				float zr = zrs[m] + dzr;
+				float zi = zis[m] + dzi;
+				float mag = zr * zr + zi * zi;
+
+				if (n >= maxIter)
+				{
+					counts[idx] = maxIter;
+					return;
+				}
+				if (mag >= 4.0f)
+				{
+					counts[idx] = n;
+					dr[idx] = zr;
+					di[idx] = zi;
+					return;
+				}
+				//rebase test |z| < |d|: below about 1e-19 the squares underflow (GPUs flush them to 0), so compare
+				//them scaled by 1/max(|dr|, |di|) instead
+				float dd = dzr * dzr + dzi * dzi;
+				bool rebase = mag < dd;
+				if (!rebase && dd < 1e-24f)
+				{
+					float ar = dzr < 0.0f ? -dzr : dzr;
+					float ai = dzi < 0.0f ? -dzi : dzi;
+					float big = ar > ai ? ar : ai;
+					if (big > 0.0f)
+					{
+						float s = 1.0f / big;
+						float szr = zr * s;
+						float szi = zi * s;
+						float sdr = dzr * s;
+						float sdi = dzi * s;
+						rebase = szr * szr + szi * szi < sdr * sdr + sdi * sdi;
+					}
+				}
+				if (rebase || m == last)
+				{
+					dzr = zr;
+					dzi = zi;
+					m = 0;
+				}
+			}
+
+			dr[idx] = dzr;
+			di[idx] = dzi;
+			ms[idx] = m;
+			ns[idx] = n;
+			Hlsl.InterlockedAdd(ref active[0], 1);
 		}
 	}
 

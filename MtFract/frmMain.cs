@@ -105,15 +105,23 @@ namespace MtFract
 			//0 best). The SIMD loops must match the scalar one exactly. Phases this machine can't run are skipped.
 			//bla: bilinear approximation (not bit-identical, so its line reports how many pixels differ).
 			//deep121g: Mark's 121G Seahorse view (MandelPic2566.png) at its own size and iterations, see BENCH_121G.
-			private static readonly (string view, eGpuMode mode, eDataType type, int lanes, int bla)[] _benchPhases =
+			//aa: adaptive anti-aliasing samples per side (0 = off); the time then includes it, the counts compared don't.
+			//GPU modes on the deep views: DeepDouble / DeepFloat force perturbation on the GPU, Auto is what Use GPU does.
+			//(deep121g without the slow BLA-forced and GPU double phases, whose results are in plan.md parts 3 and 5)
+			private static readonly (string view, eGpuMode mode, eDataType type, int lanes, int bla, int aa)[] _benchPhases =
 			{
-				("full", eGpuMode.Off, eDataType.Double, 0, 0), ("zoom", eGpuMode.Off, eDataType.Double, 0, 0),
-				("full", eGpuMode.Always, eDataType.Double, 0, 0), ("zoom", eGpuMode.Always, eDataType.Double, 0, 0),
-				("full", eGpuMode.AlwaysDouble, eDataType.Double, 0, 0), ("zoom", eGpuMode.AlwaysDouble, eDataType.Double, 0, 0),
-				("deep", eGpuMode.Off, eDataType.Perturbation, 1, 0), ("deep", eGpuMode.Off, eDataType.Perturbation, 4, 0),
-				("deep", eGpuMode.Off, eDataType.Perturbation, 8, 0), ("deep", eGpuMode.Off, eDataType.Perturbation, 16, 0),
-				("deep", eGpuMode.Off, eDataType.Perturbation, 0, 1), ("deep", eGpuMode.Off, eDataType.Perturbation, 0, 2),
-				("deep121g", eGpuMode.Off, eDataType.Perturbation, 0, 0), ("deep121g", eGpuMode.Off, eDataType.Perturbation, 0, 1), ("deep121g", eGpuMode.Off, eDataType.Perturbation, 0, 2),
+				("full", eGpuMode.Off, eDataType.Double, 0, 0, 0), ("zoom", eGpuMode.Off, eDataType.Double, 0, 0, 0),
+				("full", eGpuMode.Always, eDataType.Double, 0, 0, 0), ("zoom", eGpuMode.Always, eDataType.Double, 0, 0, 0),
+				("full", eGpuMode.AlwaysDouble, eDataType.Double, 0, 0, 0), ("zoom", eGpuMode.AlwaysDouble, eDataType.Double, 0, 0, 0),
+				("deep", eGpuMode.Off, eDataType.Perturbation, 1, 0, 0), ("deep", eGpuMode.Off, eDataType.Perturbation, 4, 0, 0),
+				("deep", eGpuMode.Off, eDataType.Perturbation, 8, 0, 0), ("deep", eGpuMode.Off, eDataType.Perturbation, 16, 0, 0),
+				("deep", eGpuMode.Off, eDataType.Perturbation, 0, 1, 0), ("deep", eGpuMode.Off, eDataType.Perturbation, 0, 2, 0),
+				("deep", eGpuMode.DeepDouble, eDataType.Perturbation, 0, 0, 0), ("deep", eGpuMode.DeepFloat, eDataType.Perturbation, 0, 0, 0),
+				("deep", eGpuMode.Off, eDataType.Perturbation, 0, 0, 4), ("deep", eGpuMode.Auto, eDataType.Perturbation, 0, 0, 4),
+				("deep121g", eGpuMode.Off, eDataType.Perturbation, 0, 0, 0), ("deep121g", eGpuMode.Off, eDataType.Perturbation, 0, 1, 0),
+				("deep121g", eGpuMode.Auto, eDataType.Perturbation, 0, 0, 0),
+				("deep121g", eGpuMode.Off, eDataType.Perturbation, 0, 0, 2), ("deep121g", eGpuMode.Auto, eDataType.Perturbation, 0, 0, 2),
+				("deep121g", eGpuMode.Auto, eDataType.Perturbation, 0, 0, 4),
 			};
 
 			//Benchmark view 4 (deep121g): the last frame of Mark's Seahorse01 zoom (MandelPic2566.png, 28 Nov 2026),
@@ -278,7 +286,8 @@ namespace MtFract
 						_useGpuMenuItem.CheckOnClick = true;
 						_useGpuMenuItem.Enabled = gpuOk;
 						_useGpuMenuItem.Checked = false;
-						_useGpuMenuItem.ToolTipText = "Render shallow views on the GPU in single precision (faster, a few boundary pixels may differ)";
+						_useGpuMenuItem.ToolTipText = "Render on the GPU in single precision: shallow views directly, deep views (down to 1e-30) " +
+							"by perturbation, including anti-aliasing (much faster; only pixels in chaotic filaments may differ)";
 						_useGpuMenuItem.Text = (Program.BenchRuns > 0) ? "Use GPU" :
 							(gpuOk ? "Use GPU (" + MandelGpu.DeviceName + ")" : "Use GPU (none found)");
 						_useGpuMenuItem.CheckedChanged += useGpuMenuItem_CheckedChanged;
@@ -1957,8 +1966,10 @@ namespace MtFract
 							//compare with this view's first phase (CPU Double, or scalar perturbation for the deep view)
 							long diffs = _plot.CountDifferences(firstSnapshot);
 							double total = (double)picFractal.Width * picFractal.Height;
+							long smoothBad = _plot.CountSmoothDifferences(firstSnapshot, out long smoothPx);
 							diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
-								"  differs from {0} {1} px ({2:0.000}%)", _benchSnapshotEngine[phase.view], diffs, 100.0 * diffs / total);
+								"  differs from {0} {1} px ({2:0.000}%), in smooth areas {3} px of {4:0.0}%",
+								_benchSnapshotEngine[phase.view], diffs, 100.0 * diffs / total, smoothBad, 100.0 * smoothPx / total);
 						}
 						else
 						{
@@ -1966,6 +1977,9 @@ namespace MtFract
 							_benchSnapshotEngine[phase.view] = "CPU " + phase.type +
 								(phase.type == eDataType.Perturbation ? " " + MandelPerturb.Description + (phase.bla == 2 ? " BLA forced" : phase.bla == 1 ? " BLA auto" : "") : "");
 						}
+						if (phase.aa > 0)
+							diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
+								"  AA {0}x{0}: {1:#,0} px refined in {2:0} ms", phase.aa, _plot.LastAaRefined, _plot.LastAaTime.TotalMilliseconds);
 						writeBenchResults(phase.view, diff);
 					}
 
@@ -1983,6 +1997,7 @@ namespace MtFract
 					_plot.GpuMode = next.mode;
 					setDataType(next.type);
 					MandelPerturb.ForceLanes = next.lanes;
+					setAaState(next.aa > 0, next.aa > 0 ? next.aa : 2);
 					_plot.UseBla = next.bla != 0;
 					_plot.ForceBla = next.bla == 2;
 					_benchTimesMs.Clear();

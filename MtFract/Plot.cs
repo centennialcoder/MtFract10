@@ -55,6 +55,8 @@ namespace MtFract
 			Auto = 1,		//GPU when the view is shallow enough for float precision
 			Always = 2,		//GPU (float) whenever possible (for testing)
 			AlwaysDouble = 3,	//GPU in double precision (for testing)
+			DeepDouble = 4,		//perturbation (deep) views on the GPU in double, shallow ones on the CPU (for testing, plan part 5)
+			DeepFloat = 5,		//perturbation views on the GPU in float (for testing, plan part 5)
 		}
 
 		public enum eDataType
@@ -157,6 +159,7 @@ namespace MtFract
 			private bool _forceBla;					//use it even where it doesn't pay (benchmark)
 			private BlaTable _bla;					//BLA table used by this render (null if off or not worth it here)
 			private BlaTable _blaTable;				//last table built (kept even when not used, so it isn't rebuilt)
+			private bool _gpuPerturbFloat;			//this picture was rendered by float perturbation on the GPU (so is its AA)
 			private double _pixStepX, _pixStepY;		//distance between pixels in double (iterStep comes from decimal, 0 when deep)
 
 			//flags and status
@@ -660,6 +663,36 @@ namespace MtFract
 			}
 
 			/// <summary>Number of pixels whose iteration count differs from an earlier snapshot.</summary>
+			/// <summary>
+			/// Differences that would show: pixels where the earlier snapshot is smooth (its 4 neighbours within 1 of it)
+			/// and this plot is off by more than 1. In chaotic filament areas neighbouring counts jump anyway and change
+			/// with any rounding difference (even fused multiply-adds), so plain CountDifferences overstates them.
+			/// Returns the number of such pixels, and the number of smooth pixels in smooth.
+			/// </summary>
+			public long CountSmoothDifferences(int[][] other, out long smooth)
+			{
+				smooth = 0;
+				long bad = 0;
+				if (plot == null || other == null) return -1;
+				int w = Math.Min(plot.Length, other.Length);
+				for (int col = 1; col < w - 1; col++)
+				{
+					int[] a = plot[col], b = other[col], bl = other[col - 1], br = other[col + 1];
+					if (a == null || b == null || bl == null || br == null) continue;
+					int h = Math.Min(a.Length, b.Length);
+					for (int row = 1; row < h - 1; row++)
+					{
+						int v = b[row];
+						if (Math.Abs(v - bl[row]) > 1 || Math.Abs(v - br[row]) > 1 ||
+							Math.Abs(v - b[row - 1]) > 1 || Math.Abs(v - b[row + 1]) > 1)
+							continue;
+						smooth++;
+						if (Math.Abs(a[row] - v) > 1) bad++;
+					}
+				}
+				return bad;
+			}
+
 			public long CountDifferences(int[][] other)
 			{
 				long diffs = 0;
@@ -676,7 +709,7 @@ namespace MtFract
 
 			private bool UseGpuForThisRender()
 			{
-				if (_gpuMode == eGpuMode.Off || !MandelGpu.IsAvailable || _usePerturbation)
+				if (_gpuMode == eGpuMode.Off || _gpuMode == eGpuMode.DeepDouble || _gpuMode == eGpuMode.DeepFloat || !MandelGpu.IsAvailable || _usePerturbation)
 					return false;
 				if (_dataType != eDataType.Double && _dataType != eDataType.Perturbation)
 					return false;
@@ -1270,6 +1303,66 @@ namespace MtFract
 						}
 					}
 
+					//GPU perturbation (deep views): the whole picture at once, falls back to the CPU below if it can't.
+					//Use GPU (Auto) renders deep views in float down to MandelGpu.MIN_FLOAT_PERTURB_STEP; DeepDouble is for tests.
+					_gpuPerturbFloat = false;
+					bool deepFloatOk = Math.Min(Math.Abs(pertStepX), Math.Abs(pertStepY)) >= MandelGpu.MIN_FLOAT_PERTURB_STEP;
+					bool wantGpuFloat = deepFloatOk && (_gpuMode == eGpuMode.DeepFloat ||
+						((_gpuMode == eGpuMode.Auto || _gpuMode == eGpuMode.Always) && MandelGpu.IsAvailable));
+					if (!gpuDone && startCol == 0 && _usePerturbation && (_gpuMode == eGpuMode.DeepDouble || wantGpuFloat))
+					{
+						int width = PlotRect.Width;
+						double[] dcrs = new double[width];
+						double[] dcis = new double[height];
+						for (int col = 0; col < width; col++)
+							dcrs[col] = (col - refCol) * pertStepX;		//same expressions as MandelPerturb.ComputeColumn
+						for (int row = 0; row < height; row++)
+							dcis[row] = -(row - refRow) * pertStepY;
+						int[] counts = new int[width * height];
+						bool smoothGpu = _smooth;
+						double[] escZr = smoothGpu ? new double[width * height] : null;
+						double[] escZi = smoothGpu ? new double[width * height] : null;
+						SetProgress(eProgressPhase.Calculating, 0);
+						bool gpuFloat = _gpuMode != eGpuMode.DeepDouble;
+						gpuDone = gpuFloat ? MandelGpu.TryRenderPerturbationFloat(orbit, dcrs, dcis, _numIterations, counts, escZr, escZi,
+							() => RenderStatus != eRenderStatus.Render_InProgress) : MandelGpu.TryRenderPerturbation(orbit, dcrs, dcis, _numIterations, counts, escZr, escZi,
+							() => RenderStatus != eRenderStatus.Render_InProgress);
+						if (gpuDone)
+						{
+							int maxIt = _numIterations;
+							double cr1 = orbit.Zr[1], ci1 = orbit.Zi[1];		//Z(1) = C, the reference point
+							Parallel.For(0, width, col =>
+							{
+								int[] column = new int[height];
+								byte[] frac = smoothGpu ? new byte[height] : null;
+								for (int row = 0, idx = col; row < height; row++, idx += width)
+								{
+									int cnt = counts[idx];
+									column[row] = cnt;
+									if (smoothGpu && cnt < maxIt)
+										frac[row] = SmoothIter.Fraction(escZr[idx], escZi[idx], cr1 + dcrs[col], ci1 + dcis[row]);
+								}
+								nextPlot[col] = column;
+								nextFrac[col] = frac;
+								SetColPixelsInBmp(col, column, frac);
+							});
+							_lastEngine = string.Format("GPU perturbation {6} ({0}; reference {1:#,0} iter{2}, {3} bits, {4:0} ms; {5})",
+								MandelGpu.DeviceName, orbit.Length - 1, orbit.ReferenceInSet ? " in set" : " escaped",
+								orbit.PrecisionBits, orbit.ComputeTime.TotalMilliseconds, MandelGpu.LastPerturbInfo, gpuFloat ? "float" : "double");
+							_gpuPerturbFloat = gpuFloat;
+						}
+						else if (RenderStatus != eRenderStatus.Render_InProgress)
+						{
+							//paused or stopped on the GPU: nothing kept; Continue renders the picture again from the start
+							_lastRenderTime = _renderWatch.Elapsed + RenderTimePartial;
+							RenderTimePartial = _lastRenderTime;
+							continueCol = 0;
+							SetProgress(eProgressPhase.None, 0);
+							Log.Info("GPU perturbation render paused or stopped");
+							return;
+						}
+					}
+
 					ParallelLoopResult result = default;
 					SetProgress(eProgressPhase.Calculating, PlotRect.Width - startCol);
 					if (!gpuDone)
@@ -1725,6 +1818,135 @@ namespace MtFract
 					offs[i] = (i + 0.5) / S - 0.5;		//sample centers inside the pixel, -0.5 .. 0.5
 				bool pert = _usePerturbation && _refOrbit != null;
 				ReferenceOrbit orbit = _refOrbit;
+				if (pert && _gpuPerturbFloat)
+				{
+					int done = RunAaSamplesGpu(colRows, colSums, S, xIdx, yIdxFor, divisor, offs);
+					if (done < 0) return false;			//paused or stopped
+					if (done >= w) return true;
+					Log.Info("GPU AA samples failed at column {0}: the CPU does the rest", done);
+					_gpuPerturbFloat = false;
+					return RunAaSamplesCpu(colRows, colSums, S, xIdx, yIdxFor, divisor, offs, done);
+				}
+				return RunAaSamplesCpu(colRows, colSums, S, xIdx, yIdxFor, divisor, offs, 0);
+			}
+
+			/// <summary>
+			/// RunAaSamples on the GPU (float perturbation, like the picture): the samples of whole columns are gathered
+			/// into batches of up to MandelGpu.POINT_BATCH points, computed in one GPU call each, then colored and summed
+			/// on the CPU. Returns the number of columns done (w when all are), or -1 if paused or stopped.
+			/// </summary>
+			private int RunAaSamplesGpu(int[][] colRows, int[][] colSums, int S, int[] xIdx, Func<int, int[]> yIdxFor, int divisor,
+				double[] offs)
+			{
+				byte[] buf = _pixels;
+				int w = _pixW, h = _pixH, stride = _pixStride;
+				ReferenceOrbit orbit = _refOrbit;
+				int refCol = w / 2, refRow = h / 2;
+				double sx = _pixStepX, sy = _pixStepY;
+				int maxIt = _numIterations;
+				bool smooth = _smooth;
+				Coloring colors = _colorLookup;
+				double cr1 = orbit.Zr[1], ci1 = orbit.Zi[1];
+				const int B = MandelGpu.POINT_BATCH;
+
+				//points per column (marked pixels x the samples of this pass)
+				int perPixel = 0;
+				foreach (int i in xIdx) perPixel += yIdxFor(i).Length;
+				float[] dcr = new float[B], dci = new float[B], zr = smooth ? new float[B] : null, zi = smooth ? new float[B] : null;
+				int[] cnts = new int[B];
+				int[] start = new int[w + 1];
+
+				int col0 = 0;
+				while (col0 < w)
+				{
+					if (RenderStatus != eRenderStatus.Render_InProgress)
+						return -1;
+					//columns col0 .. col1-1 fit in one batch
+					int col1 = col0, pts = 0;
+					while (col1 < w)
+					{
+						int n = (colRows[col1]?.Length ?? 0) * perPixel;
+						if (pts + n > B && col1 > col0) break;
+						start[col1] = pts;
+						pts += n;
+						col1++;
+					}
+					start[col1] = pts;
+
+					//sample positions: per column, sub-column i, marked pixel k, sub-row jj (the CPU path's order)
+					Parallel.For(col0, col1, col =>
+					{
+						int[] rows = colRows[col];
+						if (rows == null) return;
+						int p = start[col];
+						foreach (int i in xIdx)
+						{
+							int[] yIdx = yIdxFor(i);
+							float x = (float)((col - refCol + offs[i]) * sx);
+							foreach (int row in rows)
+								foreach (int j in yIdx)
+								{
+									dcr[p] = x;
+									dci[p] = (float)(-(row - refRow + offs[j]) * sy);
+									p++;
+								}
+						}
+					});
+
+					if (!MandelGpu.TryComputePointsFloat(orbit, dcr, dci, pts, maxIt, cnts, zr, zi,
+						() => RenderStatus != eRenderStatus.Render_InProgress))
+						return RenderStatus != eRenderStatus.Render_InProgress ? -1 : col0;
+
+					//color, sum, and show these columns
+					Parallel.For(col0, col1, col =>
+					{
+						int[] rows = colRows[col];
+						if (rows == null) return;
+						int m = rows.Length;
+						int[] sums = colSums[col] ??= new int[m * 3];
+						int p = start[col];
+						foreach (int i in xIdx)
+						{
+							int[] yIdx = yIdxFor(i);
+							for (int k = 0; k < m; k++)
+								foreach (int j in yIdx)
+								{
+									int cnt = cnts[p];
+									Color c;
+									if (smooth)
+									{
+										byte f = cnt < maxIt ? SmoothIter.Fraction(zr[p], zi[p], cr1 + dcr[p], ci1 + dci[p]) : (byte)0;
+										c = colors.ColorLookupSmooth(cnt, f, maxIt);
+									}
+									else
+										c = colors.ColorLookup(cnt, maxIt);
+									sums[k * 3] += c.B; sums[k * 3 + 1] += c.G; sums[k * 3 + 2] += c.R;
+									p++;
+								}
+						}
+						for (int k = 0; k < m; k++)
+						{
+							int o = rows[k] * stride + col * 3;
+							buf[o] = (byte)((sums[k * 3] + divisor / 2) / divisor);
+							buf[o + 1] = (byte)((sums[k * 3 + 1] + divisor / 2) / divisor);
+							buf[o + 2] = (byte)((sums[k * 3 + 2] + divisor / 2) / divisor);
+						}
+						System.Threading.Interlocked.Add(ref _progressDone, m);
+					});
+					_pixDirty = true;
+					col0 = col1;
+				}
+				return w;
+			}
+
+			/// <summary>RunAaSamples on the CPU, for columns firstCol and up.</summary>
+			private bool RunAaSamplesCpu(int[][] colRows, int[][] colSums, int S, int[] xIdx, Func<int, int[]> yIdxFor, int divisor,
+				double[] offs, int firstCol)
+			{
+				byte[] buf = _pixels;
+				int w = _pixW, h = _pixH, stride = _pixStride;
+				bool pert = _usePerturbation && _refOrbit != null;
+				ReferenceOrbit orbit = _refOrbit;
 				BlaTable bla = (_bla != null && ReferenceEquals(_bla.Orbit, orbit)) ? _bla : null;
 				int refCol = w / 2, refRow = h / 2;		//same reference pixel as the render
 				double sx = _pixStepX, sy = _pixStepY;
@@ -1732,7 +1954,7 @@ namespace MtFract
 				bool smooth = _smooth;
 				Coloring colors = _colorLookup;
 
-				ParallelLoopResult result = Parallel.For(0, w, (col, state) =>
+				ParallelLoopResult result = Parallel.For(firstCol, w, (col, state) =>
 				{
 					if (RenderStatus != eRenderStatus.Render_InProgress)
 					{
