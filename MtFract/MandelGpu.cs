@@ -169,7 +169,7 @@ namespace MtFract
 		/// Returns false if there's no GPU, it fails, or shouldStop() returns true.
 		/// </summary>
 		public static bool TryRenderPerturbation(ReferenceOrbit orbit, double[] dcrs, double[] dcis, int maxIter,
-			int[] counts, double[] escZr, double[] escZi, Func<bool> shouldStop)
+			int[] counts, double[] escZr, double[] escZi, Func<bool> shouldStop, Action<int> progress = null)
 		{
 			Initialize();
 			if (_device == null || !_device.IsDoublePrecisionSupportAvailable() || orbit.Length < 2 || orbit.Length > MAX_GPU_ORBIT)
@@ -217,6 +217,7 @@ namespace MtFract
 						_pertActive.CopyTo(active);
 						double ms = t.Elapsed.TotalMilliseconds;
 						dispatches++;
+						progress?.Invoke(active[0]);
 						if (active[0] == 0)
 							break;
 						double scale = Math.Clamp(PERTURB_DISPATCH_MS / Math.Max(ms, 1.0), 0.5, 4.0);
@@ -267,7 +268,7 @@ namespace MtFract
 		/// has (24 bits). The counts differ from the double loops only in chaotic pixels (see plan.md part 5).
 		/// </summary>
 		public static bool TryRenderPerturbationFloat(ReferenceOrbit orbit, double[] dcrs, double[] dcis, int maxIter,
-			int[] counts, double[] escZr, double[] escZi, Func<bool> shouldStop)
+			int[] counts, double[] escZr, double[] escZi, Func<bool> shouldStop, Action<int> progress = null)
 		{
 			int width = dcrs.Length, height = dcis.Length, total = width * height;
 			float[] dcrF = new float[width], dciF = new float[height];
@@ -275,7 +276,7 @@ namespace MtFract
 			for (int i = 0; i < height; i++) dciF[i] = (float)dcis[i];
 			float[] fr = escZr != null ? new float[total] : null;
 			float[] fi = escZi != null ? new float[total] : null;
-			if (!RunFloat(_imageJob, orbit, dcrF, dciF, width, height, 0, total, maxIter, counts, fr, fi, shouldStop, "picture"))
+			if (!RunFloat(_imageJob, orbit, dcrF, dciF, width, height, 0, total, maxIter, counts, fr, fi, shouldStop, "picture", progress))
 				return false;
 			if (fr != null)
 				for (int i = 0; i < total; i++)
@@ -297,7 +298,7 @@ namespace MtFract
 			if (dcr.Length != POINT_BATCH || dci.Length != POINT_BATCH || counts.Length != POINT_BATCH)
 				throw new ArgumentException("arrays must have POINT_BATCH elements");
 			int rows = (n + POINT_ROW_WIDTH - 1) / POINT_ROW_WIDTH;
-			return RunFloat(_pointJob, orbit, dcr, dci, POINT_ROW_WIDTH, rows, 1, n, maxIter, counts, escZr, escZi, shouldStop, "points");
+			return RunFloat(_pointJob, orbit, dcr, dci, POINT_ROW_WIDTH, rows, 1, n, maxIter, counts, escZr, escZi, shouldStop, "points", null);
 		}
 
 		/// <summary>
@@ -305,7 +306,7 @@ namespace MtFract
 		/// pointMode 1: thread k = row * width + col (k &lt; n) has dc (dcr[k], dci[k]).
 		/// </summary>
 		private static bool RunFloat(FloatJob job, ReferenceOrbit orbit, float[] dcr, float[] dci, int width, int height,
-			int pointMode, int n, int maxIter, int[] counts, float[] escZr, float[] escZi, Func<bool> shouldStop, string what)
+			int pointMode, int n, int maxIter, int[] counts, float[] escZr, float[] escZi, Func<bool> shouldStop, string what, Action<int> progress)
 		{
 			Initialize();
 			if (_device == null || orbit.Length < 2 || orbit.Length > MAX_GPU_ORBIT)
@@ -359,6 +360,7 @@ namespace MtFract
 						_pertActive.CopyTo(active);
 						double ms = t.Elapsed.TotalMilliseconds;
 						dispatches++;
+						progress?.Invoke(active[0]);
 						if (active[0] == 0)
 							break;
 						double scale = Math.Clamp(PERTURB_DISPATCH_MS / Math.Max(ms, 1.0), 0.5, 4.0);

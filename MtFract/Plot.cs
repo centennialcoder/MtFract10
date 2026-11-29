@@ -160,6 +160,7 @@ namespace MtFract
 			private BlaTable _bla;					//BLA table used by this render (null if off or not worth it here)
 			private BlaTable _blaTable;				//last table built (kept even when not used, so it isn't rebuilt)
 			private bool _gpuPerturbFloat;			//this picture was rendered by float perturbation on the GPU (so is its AA)
+			private bool _aaResume;					//paused during the anti-aliasing: Continue redoes only that
 			private double _pixStepX, _pixStepY;		//distance between pixels in double (iterStep comes from decimal, 0 when deep)
 
 			//flags and status
@@ -1141,6 +1142,7 @@ namespace MtFract
 					if (!bContinue)
 					{
 						RenderTimePartial = System.TimeSpan.Zero;	//Reset partials
+						_aaResume = false;
 					}
 
 					//change settings if neccessary
@@ -1305,7 +1307,8 @@ namespace MtFract
 
 					//GPU perturbation (deep views): the whole picture at once, falls back to the CPU below if it can't.
 					//Use GPU (Auto) renders deep views in float down to MandelGpu.MIN_FLOAT_PERTURB_STEP; DeepDouble is for tests.
-					_gpuPerturbFloat = false;
+					if (startCol == 0)
+						_gpuPerturbFloat = false;		//(a resumed AA pass keeps the engine its picture had)
 					bool deepFloatOk = Math.Min(Math.Abs(pertStepX), Math.Abs(pertStepY)) >= MandelGpu.MIN_FLOAT_PERTURB_STEP;
 					bool wantGpuFloat = deepFloatOk && (_gpuMode == eGpuMode.DeepFloat ||
 						((_gpuMode == eGpuMode.Auto || _gpuMode == eGpuMode.Always) && MandelGpu.IsAvailable));
@@ -1322,11 +1325,15 @@ namespace MtFract
 						bool smoothGpu = _smooth;
 						double[] escZr = smoothGpu ? new double[width * height] : null;
 						double[] escZi = smoothGpu ? new double[width * height] : null;
-						SetProgress(eProgressPhase.Calculating, 0);
+						//progress: the GPU reports the pixels still running after each dispatch
+						long totalPx = (long)width * height;
+						SetProgress(eProgressPhase.Calculating, totalPx);
+						Action<int> gpuProgress = running =>
+							System.Threading.Interlocked.Exchange(ref _progressDone, totalPx - running);
 						bool gpuFloat = _gpuMode != eGpuMode.DeepDouble;
 						gpuDone = gpuFloat ? MandelGpu.TryRenderPerturbationFloat(orbit, dcrs, dcis, _numIterations, counts, escZr, escZi,
-							() => RenderStatus != eRenderStatus.Render_InProgress) : MandelGpu.TryRenderPerturbation(orbit, dcrs, dcis, _numIterations, counts, escZr, escZi,
-							() => RenderStatus != eRenderStatus.Render_InProgress);
+							() => RenderStatus != eRenderStatus.Render_InProgress, gpuProgress) : MandelGpu.TryRenderPerturbation(orbit, dcrs, dcis, _numIterations, counts, escZr, escZi,
+							() => RenderStatus != eRenderStatus.Render_InProgress, gpuProgress);
 						if (gpuDone)
 						{
 							int maxIt = _numIterations;
@@ -1367,7 +1374,9 @@ namespace MtFract
 					SetProgress(eProgressPhase.Calculating, PlotRect.Width - startCol);
 					if (!gpuDone)
 					{
-					if (_usePerturbation)
+					if (startCol >= PlotRect.Width)
+						{ }		//nothing left but a resumed anti-aliasing pass: keep the engine of the picture
+					else if (_usePerturbation)
 						_lastEngine = string.Format("CPU perturbation {4} (reference {0:#,0} iter{1}, {2} bits, {3:0} ms{5})",
 							orbit.Length - 1, orbit.ReferenceInSet ? " in set" : " escaped", orbit.PrecisionBits,
 							orbit.ComputeTime.TotalMilliseconds,
@@ -1430,9 +1439,21 @@ namespace MtFract
 					//now we are finished
 					int lastCol;
 
-					//adaptive anti-aliasing: extra samples where neighboring colors differ (whole picture done only)
-					if (_adaptiveAa && (gpuDone || result.IsCompleted))
-						RefineAdaptiveAa();
+					//adaptive anti-aliasing: extra samples where neighboring colors differ (whole picture done only).
+					//Paused during it: keep the picture, and Continue redoes the anti-aliasing from the plain pixels.
+					bool mainDone = gpuDone || result.IsCompleted;
+					bool aaPaused = false;
+					if (_adaptiveAa && mainDone)
+					{
+						if (_aaResume)
+						{
+							//resumed after a pause in the AA: put back the pixels without anti-aliasing first
+							_aaResume = false;
+							Parallel.For(0, PlotRect.Width, col => SetColPixelsInBmp(col, nextPlot[col], nextFrac[col]));
+						}
+						if (!RefineAdaptiveAa() && RenderStatus == eRenderStatus.Render_Paused)
+							aaPaused = true;
+					}
 					SetProgress(eProgressPhase.None, 0);
 
 					//copy all the colors into the bitmap
@@ -1443,7 +1464,15 @@ namespace MtFract
 					_lastRenderTime = _renderWatch.Elapsed + RenderTimePartial;
 
 					//did we finish?
-					if (gpuDone || result.IsCompleted)
+					if (aaPaused)
+					{
+						//every column is computed; only the anti-aliasing is left for Continue
+						continueCol = PlotRect.Width;
+						_aaResume = true;
+						RenderTimePartial = _lastRenderTime;
+						Log.Info("CalcPlot paused during anti-aliasing");
+					}
+					else if (mainDone)
 					{	//we finished
 						lastCol = PlotRect.Width;
 						//clear partials
@@ -1452,8 +1481,9 @@ namespace MtFract
 						ResetPanZoom();
 						forceTotalRecalc = false;
 
-						//copy from nextPlot to plot (before telling the GUI we're done)
-						for (int col = startCol; col < lastCol; col++)
+						//copy from nextPlot to plot (before telling the GUI we're done); from column 0, because after
+						//a pause and Continue the columns before startCol were computed by the earlier part of this render
+						for (int col = 0; col < lastCol; col++)
 						{
 							plot[col] = nextPlot[col];
 							fracPlot[col] = nextFrac[col];
@@ -1709,9 +1739,9 @@ namespace MtFract
 			/// 1. mark every pixel whose color differs (any channel > AA_COLOR_THRESHOLD) from one of its 8 neighbors;
 			/// 2. replace each marked pixel by the average color of an S x S grid of samples inside it.
 			/// Uses the same engine as the render (double SIMD, or perturbation from the same reference orbit).
-			/// Stops early if the render is paused or stopped.
+			/// Stops early if the render is paused or stopped, and then returns false.
 			/// </summary>
-			private void RefineAdaptiveAa()
+			private bool RefineAdaptiveAa()
 			{
 				try
 				{
@@ -1719,7 +1749,7 @@ namespace MtFract
 					byte[] buf = _pixels;
 					int w = _pixW, h = _pixH, stride = _pixStride;
 					if (buf == null || w != PlotRect.Width || h != PlotRect.Height || _rowY == null || _rowY.Length < h)
-						return;
+						return true;
 					int T = AA_COLOR_THRESHOLD;
 
 					//1. mark (read-only pass: each pixel looks at its own neighbors)
@@ -1800,8 +1830,9 @@ namespace MtFract
 					LastAaTime = watch.Elapsed;
 					Log.Info("Adaptive AA {0}x{0}: refined {1:#,0} of {2:#,0} pixels ({3:0.0}%) in {4:0} ms{5}", S, totalMarked,
 						w * h, 100.0 * totalMarked / (w * h), watch.Elapsed.TotalMilliseconds, completed ? "" : " (stopped)");
+					return completed;
 				}
-				catch (Exception ex) { cErrlog.Log(ex); }
+				catch (Exception ex) { cErrlog.Log(ex); return true; }
 			}
 
 			/// <summary>
