@@ -305,6 +305,14 @@ namespace MtFract
 				}
 			}
 
+			/// <summary>A copy of the plot bitmap that, unlike BmpPlot, leaves bmpChanged alone (the screen still redraws).</summary>
+			public Bitmap CopyPlotBitmap()
+			{
+				FlushPixelsToBitmap();
+				lock (bitmapLock)
+					return new Bitmap(_bmpPlot);
+			}
+
 			public bool bmpChanged
 			{	//readonly
 				get { return _bmpChanged; }
@@ -614,6 +622,33 @@ namespace MtFract
 					//Recalculate
 					CalcNextPlot(false);
 					
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			/// <summary>
+			/// Shows a saved picture of this view (e.g. the PNG being opened) until the render paints over it, so the
+			/// first render doesn't start on black and the next zoom blows this picture up. Stretched to the plot size.
+			/// Only when no render is running; call it after the picture size is set and before the render starts.
+			/// </summary>
+			public void SetPreviewImage(Image image)
+			{
+				if (image == null || _renderStatus == eRenderStatus.Render_InProgress) return;
+				try
+				{
+					lock (bitmapLock)
+					{
+						var bmp = new Bitmap(PlotRect.Width, PlotRect.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+						using (Graphics gr = Graphics.FromImage(bmp))
+						{
+							gr.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+							gr.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+							gr.DrawImage(image, new Rectangle(0, 0, bmp.Width, bmp.Height));
+						}
+						_bmpPlot = bmp;
+						_pixDirty = false;		//the pixel buffer is re-read from this bitmap when the render starts
+						_bmpChanged = true;
+					}
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}

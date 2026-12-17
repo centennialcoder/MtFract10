@@ -156,6 +156,7 @@ namespace MtFract
 
 			//settings.json (null in benchmark mode): preferences and the last rendered picture
 			private AppSettings _settings;
+			private Bitmap _lastRenderBmp;		//picture of settings.json's LastFractal, written to last.png on exit
 			private bool _applying;		//applying a fractal file: menu handlers must not recolor or render
 
 			//Benchmark view 2: zoomed-in area near the main cardioid's neck (center -0.74993072836, 0.05946278310),
@@ -1435,7 +1436,8 @@ namespace MtFract
 			/// Applies a fractal file: picture size, render settings, colors, zoom series and view (any may be missing),
 			/// then renders it. Returns false if nothing was applied (a render is still running).
 			/// </summary>
-			private bool applyFractal(FractalFile f, bool interactive)
+			/// <param name="preview">A saved picture of this view (from a PNG), shown while it renders; null for none.</param>
+			private bool applyFractal(FractalFile f, bool interactive, Image preview = null)
 			{
 				if (_plot.RenderStatus == eRenderStatus.Render_InProgress)
 				{
@@ -1506,6 +1508,10 @@ namespace MtFract
 							height, pr.Width, pr.Height);
 						resetPanRect();
 						_move = new Point(0, 0);
+						//show the saved picture right away (same shape only), so the render and the next zoom start from it
+						if (preview != null && preview.Height > 0 &&
+							Math.Abs((double)preview.Width / preview.Height - (double)pr.Width / pr.Height) < 0.02 * pr.Width / pr.Height)
+							_plot.SetPreviewImage(preview);
 						_plot.ForceTotalRecalc();
 						_plot.ResetPlotBoundary(rect);		//starts the render
 						_recalcAll = false;
@@ -1723,7 +1729,8 @@ namespace MtFract
 						FractalFile f = readFractalFile(dlg.FileName, this);
 						if (f == null) return;
 						rememberFolder(dlg.FileName);
-						applyFractal(f, true);
+						using (Bitmap preview = loadPngPicture(dlg.FileName))
+							applyFractal(f, true, preview);
 						if (_frmSeries != null && !_frmSeries.IsDisposed && _frmSeries.Visible)
 							_frmSeries.RefreshData(_series);
 					}
@@ -1877,8 +1884,68 @@ namespace MtFract
 				{
 					_settings.LastFractal = buildFractalFile(true, true);
 					_settings.Save();
+					//keep its picture too: written to last.png on exit and shown on the next start while it renders
+					Bitmap old = _lastRenderBmp;
+					_lastRenderBmp = _plot.CopyPlotBitmap();
+					old?.Dispose();
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			private static string LastRenderPicturePath => Path.Combine(AppSettings.Folder, "last.png");
+
+			/// <summary>The picture in a PNG file (read into memory, so the file isn't locked), or null if it isn't a PNG.</summary>
+			private static Bitmap loadPngPicture(string path)
+			{
+				try
+				{
+					byte[] bytes = File.ReadAllBytes(path);
+					if (!PngText.IsPng(bytes)) return null;
+					using (var ms = new MemoryStream(bytes))
+					using (var img = Image.FromStream(ms))
+						return new Bitmap(img);
+				}
+				catch (Exception ex)
+				{
+					Log.Info("Could not read the picture in {0}: {1}", path, ex.Message);
+					return null;
+				}
+			}
+
+			/// <summary>last.png, if it is the picture of this view (it is written on exit, so a crash can leave an older one).</summary>
+			private static Bitmap loadLastRenderPicture(FractalFile last)
+			{
+				string path = LastRenderPicturePath;
+				if (last?.View == null || !File.Exists(path)) return null;
+				try
+				{
+					FractalFile saved = FractalFile.TryLoad(path);
+					if (saved?.View == null || saved.View.CenterRe != last.View.CenterRe || saved.View.CenterIm != last.View.CenterIm ||
+						saved.View.Height != last.View.Height)
+					{
+						Log.Info("last.png is not the last render's picture: not shown");
+						return null;
+					}
+				}
+				catch (Exception ex)
+				{
+					Log.Info("last.png could not be read: " + ex.Message);
+					return null;
+				}
+				return loadPngPicture(path);
+			}
+
+			/// <summary>On exit: the last finished render's picture, with its view, for the next start.</summary>
+			private void saveLastRenderPicture()
+			{
+				if (_lastRenderBmp == null || _settings?.LastFractal == null) return;
+				try
+				{
+					Directory.CreateDirectory(AppSettings.Folder);
+					var f = new FractalFile { View = _settings.LastFractal.View, Picture = _settings.LastFractal.Picture };
+					PngText.SaveWithText(_lastRenderBmp, LastRenderPicturePath, PngText.KEYWORD, f.ToJson());
+				}
+				catch (Exception ex) { Log.Info("last.png could not be saved: " + ex.Message); }
 			}
 
 			/// <summary>On startup: window position, then the last rendered picture (unless --fresh). True if it was restored.</summary>
@@ -1904,7 +1971,9 @@ namespace MtFract
 					FractalFile opened = readFractalFile(Program.OpenFile, this);
 					if (opened != null)
 					{
-						bool applied = applyFractal(opened, false);
+						bool applied;
+						using (Bitmap preview = loadPngPicture(Program.OpenFile))
+							applied = applyFractal(opened, false, preview);
 						keepOnScreen();
 						//a zoom-only file renders nothing itself: the caller renders the default view
 						return applied && (opened.View != null || opened.Render != null || opened.Picture != null);
@@ -1912,7 +1981,9 @@ namespace MtFract
 				}
 				if (Program.Fresh || _settings.LastFractal == null) return false;
 				Log.Info("Restoring the last rendered picture from " + AppSettings.FilePath);
-				bool ok = applyFractal(_settings.LastFractal, false);
+				bool ok;
+				using (Bitmap preview = loadLastRenderPicture(_settings.LastFractal))
+					ok = applyFractal(_settings.LastFractal, false, preview);
 				keepOnScreen();
 				return ok;
 			}
@@ -1927,6 +1998,7 @@ namespace MtFract
 				if (_settings.LastFractal != null && _plot != null)
 					_settings.LastFractal.ZoomSeries = seriesInfo(_series.ZoomType != eZoomType.Manual ? _series.ZoomType : _seriesResumeType, currentAa());
 				_settings.Save();
+				saveLastRenderPicture();
 			}
 
 			#endregion
