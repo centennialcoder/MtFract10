@@ -151,6 +151,10 @@ namespace MtFract
 			/// Double has about 16 digits, so by 1e-13 a pixel is only a few hundred double steps wide.
 			/// </summary>
 			public const double PERTURB_RELATIVE_STEP = 1e-13;
+
+			/// <summary>Pixels per GPU strip (enough to keep the GPU busy), and at most this many strips per picture.</summary>
+			private const int GPU_STRIP_PIXELS = 400000;
+			private const int GPU_MAX_STRIPS = 24;
 			/// <summary>Smallest pixel spacing: the per-pixel differences are doubles, which run out near 1e-308.</summary>
 			public const double MIN_PIXEL_STEP = 1e-290;
 			private ReferenceOrbit _refOrbit;			//reference orbit of the last perturbation render (reused if the view didn't move)
@@ -1347,8 +1351,12 @@ namespace MtFract
 					bool deepFloatOk = Math.Min(Math.Abs(pertStepX), Math.Abs(pertStepY)) >= MandelGpu.MIN_FLOAT_PERTURB_STEP;
 					bool wantGpuFloat = deepFloatOk && (_gpuMode == eGpuMode.DeepFloat ||
 						((_gpuMode == eGpuMode.Auto || _gpuMode == eGpuMode.Always) && MandelGpu.IsAvailable));
-					if (!gpuDone && startCol == 0 && _usePerturbation && (_gpuMode == eGpuMode.DeepDouble || wantGpuFloat))
+					bool gpuStopped = false;
+					if (!gpuDone && startCol < PlotRect.Width && _usePerturbation && (_gpuMode == eGpuMode.DeepDouble || wantGpuFloat))
 					{
+						//The picture goes to the GPU in vertical strips (about GPU_STRIP_PIXELS pixels each), and each strip is
+						//colored as it finishes so the screen fills from left to right like the CPU path. A pause keeps the
+						//finished strips (Continue resumes at the next one); a failure leaves the rest to the CPU.
 						int width = PlotRect.Width;
 						double[] dcrs = new double[width];
 						double[] dcis = new double[height];
@@ -1356,28 +1364,45 @@ namespace MtFract
 							dcrs[col] = (col - refCol) * pertStepX;		//same expressions as MandelPerturb.ComputeColumn
 						for (int row = 0; row < height; row++)
 							dcis[row] = -(row - refRow) * pertStepY;
-						int[] counts = new int[width * height];
 						bool smoothGpu = _smooth;
-						double[] escZr = smoothGpu ? new double[width * height] : null;
-						double[] escZi = smoothGpu ? new double[width * height] : null;
+						bool gpuFloat = _gpuMode != eGpuMode.DeepDouble;
+						int maxIt = _numIterations;
+						double cr1 = orbit.Zr[1], ci1 = orbit.Zi[1];		//Z(1) = C, the reference point
+						int stripW = Math.Max(1, Math.Min(width, Math.Max((GPU_STRIP_PIXELS + height - 1) / height, (width + GPU_MAX_STRIPS - 1) / GPU_MAX_STRIPS)));
+						int[] counts = new int[stripW * height];
+						double[] escZr = smoothGpu ? new double[stripW * height] : null;
+						double[] escZi = smoothGpu ? new double[stripW * height] : null;
 						//progress: the GPU reports the pixels still running after each dispatch
 						long totalPx = (long)width * height;
 						SetProgress(eProgressPhase.Calculating, totalPx);
-						Action<int> gpuProgress = running =>
-							System.Threading.Interlocked.Exchange(ref _progressDone, totalPx - running);
-						bool gpuFloat = _gpuMode != eGpuMode.DeepDouble;
-						gpuDone = gpuFloat ? MandelGpu.TryRenderPerturbationFloat(orbit, dcrs, dcis, _numIterations, counts, escZr, escZi,
-							() => RenderStatus != eRenderStatus.Render_InProgress, gpuProgress) : MandelGpu.TryRenderPerturbation(orbit, dcrs, dcis, _numIterations, counts, escZr, escZi,
-							() => RenderStatus != eRenderStatus.Render_InProgress, gpuProgress);
-						if (gpuDone)
+						System.Threading.Interlocked.Exchange(ref _progressDone, (long)startCol * height);
+						int doneCol = startCol;
+						string info = "";
+						while (doneCol < width)
 						{
-							int maxIt = _numIterations;
-							double cr1 = orbit.Zr[1], ci1 = orbit.Zi[1];		//Z(1) = C, the reference point
-							Parallel.For(0, width, col =>
+							int col0 = doneCol;
+							int sw = Math.Min(stripW, width - col0);
+							int stripPx = sw * height;
+							double[] sdcrs = new double[sw];
+							Array.Copy(dcrs, col0, sdcrs, 0, sw);
+							long before = (long)col0 * height;
+							Action<int> gpuProgress = running =>
+								System.Threading.Interlocked.Exchange(ref _progressDone, before + stripPx - running);
+							Func<bool> stop = () => RenderStatus != eRenderStatus.Render_InProgress;
+							bool ok = gpuFloat ? MandelGpu.TryRenderPerturbationFloat(orbit, sdcrs, dcis, maxIt, counts, escZr, escZi, stop, gpuProgress)
+								: MandelGpu.TryRenderPerturbation(orbit, sdcrs, dcis, maxIt, counts, escZr, escZi, stop, gpuProgress);
+							if (!ok)
 							{
+								gpuStopped = RenderStatus != eRenderStatus.Render_InProgress;
+								break;
+							}
+							info = MandelGpu.LastPerturbInfo;
+							Parallel.For(0, sw, c =>
+							{
+								int col = col0 + c;
 								int[] column = new int[height];
 								byte[] frac = smoothGpu ? new byte[height] : null;
-								for (int row = 0, idx = col; row < height; row++, idx += width)
+								for (int row = 0, idx = c; row < height; row++, idx += sw)
 								{
 									int cnt = counts[idx];
 									column[row] = cnt;
@@ -1388,26 +1413,35 @@ namespace MtFract
 								nextFrac[col] = frac;
 								SetColPixelsInBmp(col, column, frac);
 							});
-							_lastEngine = string.Format("GPU perturbation {6} ({0}; reference {1:#,0} iter{2}, {3} bits, {4:0} ms; {5})",
+							doneCol = col0 + sw;
+							System.Threading.Interlocked.Exchange(ref _progressDone, (long)doneCol * height);
+						}
+						if (doneCol >= width)
+						{
+							gpuDone = true;
+							_lastEngine = string.Format("GPU perturbation {6} ({0}; reference {1:#,0} iter{2}, {3} bits, {4:0} ms; {5}; {7} strips)",
 								MandelGpu.DeviceName, orbit.Length - 1, orbit.ReferenceInSet ? " in set" : " escaped",
-								orbit.PrecisionBits, orbit.ComputeTime.TotalMilliseconds, MandelGpu.LastPerturbInfo, gpuFloat ? "float" : "double");
+								orbit.PrecisionBits, orbit.ComputeTime.TotalMilliseconds, info, gpuFloat ? "float" : "double",
+								(width + stripW - 1) / stripW);
 							_gpuPerturbFloat = gpuFloat;
 						}
-						else if (RenderStatus != eRenderStatus.Render_InProgress)
+						else if (gpuStopped)
 						{
-							//paused or stopped on the GPU: nothing kept; Continue renders the picture again from the start
-							_lastRenderTime = _renderWatch.Elapsed + RenderTimePartial;
-							RenderTimePartial = _lastRenderTime;
-							continueCol = 0;
-							SetProgress(eProgressPhase.None, 0);
-							Log.Info("GPU perturbation render paused or stopped");
-							return;
+							//paused or stopped between or inside strips: the finished strips stay, Continue resumes at doneCol
+							continueCol = doneCol;
+							Log.Info("GPU perturbation render paused or stopped at column {0}", doneCol);
+						}
+						else
+						{
+							startCol = doneCol;		//the GPU failed: the CPU does the rest
+							Log.Info("GPU perturbation failed at column {0}: the CPU does the rest", doneCol);
 						}
 					}
 
 					ParallelLoopResult result = default;
-					SetProgress(eProgressPhase.Calculating, PlotRect.Width - startCol);
-					if (!gpuDone)
+					if (!gpuStopped)
+						SetProgress(eProgressPhase.Calculating, PlotRect.Width - startCol);
+					if (!gpuDone && !gpuStopped)
 					{
 					if (startCol >= PlotRect.Width)
 						{ }		//nothing left but a resumed anti-aliasing pass: keep the engine of the picture
