@@ -733,6 +733,28 @@ namespace MtFract
 				return bad;
 			}
 
+			/// <summary>
+			/// Pixels whose count is off by more than this fraction of the earlier snapshot's (and by more than 1).
+			/// At high iteration limits neighbouring counts differ by far more than 1 even where the colors are smooth,
+			/// so CountSmoothDifferences finds almost no smooth pixels; this measures how far off the counts are instead.
+			/// </summary>
+			public long CountRelativeDifferences(int[][] other, double fraction)
+			{
+				long bad = 0;
+				if (plot == null || other == null) return -1;
+				for (int col = 0; col < Math.Min(plot.Length, other.Length); col++)
+				{
+					int[] a = plot[col], b = other[col];
+					if (a == null || b == null) continue;
+					for (int row = 0; row < Math.Min(a.Length, b.Length); row++)
+					{
+						int d = Math.Abs(a[row] - b[row]);
+						if (d > 1 && d > fraction * b[row]) bad++;
+					}
+				}
+				return bad;
+			}
+
 			public long CountDifferences(int[][] other)
 			{
 				long diffs = 0;
@@ -1366,6 +1388,7 @@ namespace MtFract
 							dcis[row] = -(row - refRow) * pertStepY;
 						bool smoothGpu = _smooth;
 						bool gpuFloat = _gpuMode != eGpuMode.DeepDouble;
+						int scaleExp = MandelGpu.DeltaScaleExp(Math.Min(Math.Abs(pertStepX), Math.Abs(pertStepY)));
 						int maxIt = _numIterations;
 						double cr1 = orbit.Zr[1], ci1 = orbit.Zi[1];		//Z(1) = C, the reference point
 						int stripW = Math.Max(1, Math.Min(width, Math.Max((GPU_STRIP_PIXELS + height - 1) / height, (width + GPU_MAX_STRIPS - 1) / GPU_MAX_STRIPS)));
@@ -1389,7 +1412,7 @@ namespace MtFract
 							Action<int> gpuProgress = running =>
 								System.Threading.Interlocked.Exchange(ref _progressDone, before + stripPx - running);
 							Func<bool> stop = () => RenderStatus != eRenderStatus.Render_InProgress;
-							bool ok = gpuFloat ? MandelGpu.TryRenderPerturbationFloat(orbit, sdcrs, dcis, maxIt, counts, escZr, escZi, stop, gpuProgress)
+							bool ok = gpuFloat ? MandelGpu.TryRenderPerturbationFloat(orbit, sdcrs, dcis, maxIt, scaleExp, counts, escZr, escZi, stop, gpuProgress)
 								: MandelGpu.TryRenderPerturbation(orbit, sdcrs, dcis, maxIt, counts, escZr, escZi, stop, gpuProgress);
 							if (!ok)
 							{
@@ -1947,6 +1970,9 @@ namespace MtFract
 				bool smooth = _smooth;
 				Coloring colors = _colorLookup;
 				double cr1 = orbit.Zr[1], ci1 = orbit.Zi[1];
+				//dc in the shader's scale (see MandelGpu.DeltaScaleExp): multiplying by a power of two is exact
+				int scaleExp = MandelGpu.DeltaScaleExp(Math.Min(Math.Abs(sx), Math.Abs(sy)));
+				double up = Math.ScaleB(1.0, scaleExp);
 				const int B = MandelGpu.POINT_BATCH;
 
 				//points per column (marked pixels x the samples of this pass)
@@ -1982,18 +2008,18 @@ namespace MtFract
 						foreach (int i in xIdx)
 						{
 							int[] yIdx = yIdxFor(i);
-							float x = (float)((col - refCol + offs[i]) * sx);
+							float x = (float)((col - refCol + offs[i]) * sx * up);
 							foreach (int row in rows)
 								foreach (int j in yIdx)
 								{
 									dcr[p] = x;
-									dci[p] = (float)(-(row - refRow + offs[j]) * sy);
+									dci[p] = (float)(-(row - refRow + offs[j]) * sy * up);
 									p++;
 								}
 						}
 					});
 
-					if (!MandelGpu.TryComputePointsFloat(orbit, dcr, dci, pts, maxIt, cnts, zr, zi,
+					if (!MandelGpu.TryComputePointsFloat(orbit, dcr, dci, pts, maxIt, scaleExp, cnts, zr, zi,
 						() => RenderStatus != eRenderStatus.Render_InProgress))
 						return RenderStatus != eRenderStatus.Render_InProgress ? -1 : col0;
 

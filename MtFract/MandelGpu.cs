@@ -254,9 +254,31 @@ namespace MtFract
 
 		/// <summary>
 		/// Smallest pixel spacing for the float perturbation shader. Float's exponent ends near 1e-38 (and GPUs flush
-		/// smaller values to 0), so the deltas need some room above that.
+		/// smaller values to 0), so the shader keeps dc and the deltas scaled up by 2^DeltaScaleExp (see there). With
+		/// the scale at its limit of 2^MAX_DELTA_SCALE_EXP, a one-pixel dc at this spacing is still about 2^-91 in the
+		/// shader, far enough above float's 2^-126 for the products in the loop.
 		/// </summary>
-		public const double MIN_FLOAT_PERTURB_STEP = 1e-30;
+		public const double MIN_FLOAT_PERTURB_STEP = 1e-45;
+
+		/// <summary>
+		/// Largest scale exponent. A delta is at most about 32 (|z|, |Z| &lt;= 2 before the escape), so a scaled delta
+		/// is at most 2^(S + 5). The loop computes the d^2 term as (d * 2^-S) * d, but the shader compiler may reorder
+		/// that to d * d * 2^-S, so the square of a scaled delta must also fit in float: 2^(2 * (58 + 5)) = 2^126.
+		/// (Measured: on the deep bench view S = 63 gives the same picture as S = 40, S = 64 differs, S = 70 is wrong.)
+		/// </summary>
+		public const int MAX_DELTA_SCALE_EXP = 58;
+
+		/// <summary>
+		/// The shader stores dc and the deltas times 2^S, with S chosen from the pixel spacing so a one-pixel dc is
+		/// about 1. Multiplying by a power of two is exact, so this changes nothing except that values which would
+		/// underflow float (below ~1e-38) no longer do. Callers of TryComputePointsFloat scale their dc with this too.
+		/// </summary>
+		public static int DeltaScaleExp(double pixelStep)
+		{
+			double s = Math.Abs(pixelStep);
+			if (!(s > 0) || s >= 1e-20) return 0;		//no scaling needed (and none used before deep views needed it)
+			return Math.Clamp(-Math.ILogB(s), 0, MAX_DELTA_SCALE_EXP);
+		}
 
 		private const int POINT_ROW_WIDTH = 4096;
 		/// <summary>Points per TryComputePointsFloat call (POINT_ROW_WIDTH x 1024). Callers pass arrays of this length.</summary>
@@ -267,16 +289,18 @@ namespace MtFract
 		/// float about 64x faster than double. Perturbation only needs relative precision in the deltas, which float
 		/// has (24 bits). The counts differ from the double loops only in chaotic pixels (see plan.md part 5).
 		/// </summary>
-		public static bool TryRenderPerturbationFloat(ReferenceOrbit orbit, double[] dcrs, double[] dcis, int maxIter,
+		/// scaleExp: DeltaScaleExp of the pixel spacing (dc is passed unscaled).
+		public static bool TryRenderPerturbationFloat(ReferenceOrbit orbit, double[] dcrs, double[] dcis, int maxIter, int scaleExp,
 			int[] counts, double[] escZr, double[] escZi, Func<bool> shouldStop, Action<int> progress = null)
 		{
 			int width = dcrs.Length, height = dcis.Length, total = width * height;
 			float[] dcrF = new float[width], dciF = new float[height];
-			for (int i = 0; i < width; i++) dcrF[i] = (float)dcrs[i];
-			for (int i = 0; i < height; i++) dciF[i] = (float)dcis[i];
+			double up = Math.ScaleB(1.0, scaleExp);		//exact: a power of two
+			for (int i = 0; i < width; i++) dcrF[i] = (float)(dcrs[i] * up);
+			for (int i = 0; i < height; i++) dciF[i] = (float)(dcis[i] * up);
 			float[] fr = escZr != null ? new float[total] : null;
 			float[] fi = escZi != null ? new float[total] : null;
-			if (!RunFloat(_imageJob, orbit, dcrF, dciF, width, height, 0, total, maxIter, counts, fr, fi, shouldStop, "picture", progress))
+			if (!RunFloat(_imageJob, orbit, dcrF, dciF, width, height, 0, total, maxIter, scaleExp, counts, fr, fi, shouldStop, "picture", progress))
 				return false;
 			if (fr != null)
 				for (int i = 0; i < total; i++)
@@ -290,15 +314,16 @@ namespace MtFract
 		/// <summary>
 		/// Float perturbation for a list of points: point k is at reference + (dcr[k], dci[k]), k &lt; n.
 		/// All arrays must have POINT_BATCH elements. escZr/escZi (optional) get z at the escape.
+		/// dcr and dci are already scaled by 2^scaleExp (DeltaScaleExp of the pixel spacing).
 		/// </summary>
-		public static bool TryComputePointsFloat(ReferenceOrbit orbit, float[] dcr, float[] dci, int n, int maxIter,
+		public static bool TryComputePointsFloat(ReferenceOrbit orbit, float[] dcr, float[] dci, int n, int maxIter, int scaleExp,
 			int[] counts, float[] escZr, float[] escZi, Func<bool> shouldStop)
 		{
 			if (n <= 0) return true;
 			if (dcr.Length != POINT_BATCH || dci.Length != POINT_BATCH || counts.Length != POINT_BATCH)
 				throw new ArgumentException("arrays must have POINT_BATCH elements");
 			int rows = (n + POINT_ROW_WIDTH - 1) / POINT_ROW_WIDTH;
-			return RunFloat(_pointJob, orbit, dcr, dci, POINT_ROW_WIDTH, rows, 1, n, maxIter, counts, escZr, escZi, shouldStop, "points", null);
+			return RunFloat(_pointJob, orbit, dcr, dci, POINT_ROW_WIDTH, rows, 1, n, maxIter, scaleExp, counts, escZr, escZi, shouldStop, "points", null);
 		}
 
 		/// <summary>
@@ -306,7 +331,7 @@ namespace MtFract
 		/// pointMode 1: thread k = row * width + col (k &lt; n) has dc (dcr[k], dci[k]).
 		/// </summary>
 		private static bool RunFloat(FloatJob job, ReferenceOrbit orbit, float[] dcr, float[] dci, int width, int height,
-			int pointMode, int n, int maxIter, int[] counts, float[] escZr, float[] escZi, Func<bool> shouldStop, string what, Action<int> progress)
+			int pointMode, int n, int maxIter, int scaleExp, int[] counts, float[] escZr, float[] escZi, Func<bool> shouldStop, string what, Action<int> progress)
 		{
 			Initialize();
 			if (_device == null || orbit.Length < 2 || orbit.Length > MAX_GPU_ORBIT)
@@ -356,7 +381,8 @@ namespace MtFract
 						_pertActive.CopyFrom(zero);
 						var t = System.Diagnostics.Stopwatch.StartNew();
 						_device.For(width, height, new PerturbFloatShader(job.Counts, job.Dr, job.Di, job.M, job.N, _pertActive,
-							_orbitZrF, _orbitZiF, job.Dcr, job.Dci, width, orbit.Length - 1, maxIter, chunk, pointMode, n));
+							_orbitZrF, _orbitZiF, job.Dcr, job.Dci, width, orbit.Length - 1, maxIter, chunk, pointMode, n,
+							(float)Math.ScaleB(1.0, -scaleExp), (float)Math.ScaleB(1.0, scaleExp)));
 						_pertActive.CopyTo(active);
 						double ms = t.Elapsed.TotalMilliseconds;
 						dispatches++;
@@ -708,12 +734,16 @@ namespace MtFract
 		private readonly int chunk;
 		private readonly int pointMode;
 		private readonly int count;
+		private readonly float down;		//2^-S: scaled delta to real
+		private readonly float up;			//2^S: real to scaled delta
 
 		public PerturbFloatShader(ReadWriteBuffer<int> counts, ReadWriteBuffer<float> dr, ReadWriteBuffer<float> di,
 			ReadWriteBuffer<int> ms, ReadWriteBuffer<int> ns, ReadWriteBuffer<int> active,
 			ReadOnlyBuffer<float> zrs, ReadOnlyBuffer<float> zis, ReadOnlyBuffer<float> dcrs, ReadOnlyBuffer<float> dcis,
-			int width, int last, int maxIter, int chunk, int pointMode, int count)
+			int width, int last, int maxIter, int chunk, int pointMode, int count, float down, float up)
 		{
+			this.down = down;
+			this.up = up;
 			this.counts = counts;
 			this.dr = dr;
 			this.di = di;
@@ -759,19 +789,26 @@ namespace MtFract
 			int m = ms[idx];
 			int n = ns[idx];
 
+			//dcr, dci, dzr and dzi are scaled by 2^S (up), so deep views don't underflow float; real = scaled * down.
+			//With S = 0 (up = down = 1) this is the plain loop. Powers of two scale exactly, so the results only
+			//differ where the unscaled values would have underflowed.
 			for (int k = 0; k < chunk; k++)
 			{
 				float zr0 = zrs[m];
 				float zi0 = zis[m];
-				float ndr = 2.0f * (zr0 * dzr - zi0 * dzi) + (dzr * dzr - dzi * dzi) + dcr;
-				float ndi = 2.0f * (zr0 * dzi + zi0 * dzr) + 2.0f * dzr * dzi + dci;
+				float rdr = dzr * down;		//real delta (only for the d^2 term: it underflows to 0 where it doesn't matter)
+				float rdi = dzi * down;
+				float ndr = 2.0f * (zr0 * dzr - zi0 * dzi) + (rdr * dzr - rdi * dzi) + dcr;
+				float ndi = 2.0f * (zr0 * dzi + zi0 * dzr) + 2.0f * rdr * dzi + dci;
 				dzr = ndr;
 				dzi = ndi;
 				m++;
 				n++;
 
-				float zr = zrs[m] + dzr;
-				float zi = zis[m] + dzi;
+				rdr = dzr * down;
+				rdi = dzi * down;
+				float zr = zrs[m] + rdr;
+				float zi = zis[m] + rdi;
 				float mag = zr * zr + zi * zi;
 
 				if (n >= maxIter)
@@ -787,8 +824,9 @@ namespace MtFract
 					return;
 				}
 				//rebase test |z| < |d|: below about 1e-19 the squares underflow (GPUs flush them to 0), so compare
-				//them scaled by 1/max(|dr|, |di|) instead
-				float dd = dzr * dzr + dzi * dzi;
+				//them scaled by 1/max(|dr|, |di|) instead (z brought to the deltas' scale first; if that overflows,
+				//|z| is far larger than |d| and the comparison is rightly false)
+				float dd = rdr * rdr + rdi * rdi;
 				bool rebase = mag < dd;
 				if (!rebase && dd < 1e-24f)
 				{
@@ -798,8 +836,8 @@ namespace MtFract
 					if (big > 0.0f)
 					{
 						float s = 1.0f / big;
-						float szr = zr * s;
-						float szi = zi * s;
+						float szr = (zr * up) * s;
+						float szi = (zi * up) * s;
 						float sdr = dzr * s;
 						float sdi = dzi * s;
 						rebase = szr * szr + szi * szi < sdr * sdr + sdi * sdi;
@@ -807,8 +845,8 @@ namespace MtFract
 				}
 				if (rebase || m == last)
 				{
-					dzr = zr;
-					dzi = zi;
+					dzr = zr * up;
+					dzi = zi * up;
 					m = 0;
 				}
 			}

@@ -122,6 +122,8 @@ namespace MtFract
 				("deep121g", eGpuMode.Auto, eDataType.Perturbation, 0, 0, 0),
 				("deep121g", eGpuMode.Off, eDataType.Perturbation, 0, 0, 2), ("deep121g", eGpuMode.Auto, eDataType.Perturbation, 0, 0, 2),
 				("deep121g", eGpuMode.Auto, eDataType.Perturbation, 0, 0, 4),
+				("deep4e28", eGpuMode.Off, eDataType.Perturbation, 0, 0, 0), ("deep4e28", eGpuMode.Auto, eDataType.Perturbation, 0, 0, 0),
+				("deep4e28", eGpuMode.Auto, eDataType.Perturbation, 0, 0, 2),
 			};
 
 			//Benchmark view 4 (deep121g): the last frame of Mark's Seahorse01 zoom (MandelPic2566.png, 28 Nov 2026),
@@ -132,6 +134,14 @@ namespace MtFract
 			private const double BENCH_121G_HEIGHT = 2.141162336730586E-11;
 			private const int BENCH_121G_WIDTH = 3828, BENCH_121G_PIC_HEIGHT = 1994, BENCH_121G_ITER = 65536;
 			private const int BENCH_121G_RUNS = 2;
+
+			//Benchmark view 5 (deep4e28): Mark's back6 zoom (back6-6635.png, 16 Dec 2026), 4.34e28 magnification and
+			//1,048,576 iterations, at a third of its size: the pixel spacing (about 9e-32) is below 1e-30, where the GPU
+			//needs its scaled deltas (MandelGpu.DeltaScaleExp). One timed render. Alone:  MtFract.exe --bench 1 deep4e28
+			private const string BENCH_4E28_RE = "0.3705849787205149133609404223794959640634";
+			private const string BENCH_4E28_IM = "0.09180587735109193594414829655670330390511";
+			private const double BENCH_4E28_HEIGHT = 5.993299579213589E-29;
+			private const int BENCH_4E28_WIDTH = 1280, BENCH_4E28_PIC_HEIGHT = 666, BENCH_4E28_ITER = 1048576;
 
 			//Options > Use GPU menu item
 			private ToolStripMenuItem _useGpuMenuItem;
@@ -280,14 +290,14 @@ namespace MtFract
 						setDataType((Program.BenchRuns > 0) ? eDataType.Double : eDataType.Perturbation);
 
 						//Plot initial Mandelbrot
-						//Options > Use GPU: off by default (float is only accurate for shallow views, see Plot.GPU_MIN_RELATIVE_STEP)
+						//Options > Use GPU: on when there is a GPU (set again from settings.json below); off in the benchmark
 						//(in benchmark mode DirectX is left alone until the GPU phases)
 						bool gpuOk = (Program.BenchRuns > 0) || MandelGpu.IsAvailable;
 						_useGpuMenuItem = new ToolStripMenuItem();
 						_useGpuMenuItem.CheckOnClick = true;
 						_useGpuMenuItem.Enabled = gpuOk;
-						_useGpuMenuItem.Checked = false;
-						_useGpuMenuItem.ToolTipText = "Render on the GPU in single precision: shallow views directly, deep views (down to 1e-30) " +
+						_useGpuMenuItem.Checked = gpuOk && Program.BenchRuns == 0;
+						_useGpuMenuItem.ToolTipText = "Render on the GPU in single precision: shallow views directly, deep views (down to 1e-45) " +
 							"by perturbation, including anti-aliasing (much faster; only pixels in chaotic filaments may differ)";
 						_useGpuMenuItem.Text = (Program.BenchRuns > 0) ? "Use GPU" :
 							(gpuOk ? "Use GPU (" + MandelGpu.DeviceName + ")" : "Use GPU (none found)");
@@ -344,6 +354,9 @@ namespace MtFract
 							DEFAULT_ITERATIONS, DEFAULT_CYCLE_TYPE, DEFAULT_CYCLE_FACTOR, MandelSimd.Description);
 						//the last rendered picture from settings.json, or the whole set
 						_settings = (Program.BenchRuns > 0) ? null : AppSettings.Load();
+						//Use GPU is this computer's setting: the user's last choice, else on if there is a GPU
+						if (_settings?.UseGpu != null && _useGpuMenuItem.Enabled)
+							_useGpuMenuItem.Checked = _settings.UseGpu.Value;
 						this.FormClosing += (s, ev) => { try { saveSettingsOnExit(); } catch (Exception ex) { cErrlog.Log(ex); } };
 						if (_settings == null || !restoreSettings())
 							_plot.CalcPlot(_recalcAll);
@@ -1461,8 +1474,7 @@ namespace MtFract
 						if (Enum.TryParse(f.Render.Precision, true, out eDataType dt) &&
 							(dt == eDataType.Double || dt == eDataType.Perturbation))
 							setDataType(dt);
-						if (_useGpuMenuItem.Enabled)
-							_useGpuMenuItem.Checked = f.Render.Gpu;
+						//f.Render.Gpu is not applied: Use GPU belongs to this computer (settings.json), not the picture
 						_smoothMenuItem.Checked = f.Render.Smooth;
 						_plot.Smooth = f.Render.Smooth;
 						_blaMenuItem.Checked = f.Render.Bla ?? true;
@@ -2042,6 +2054,9 @@ namespace MtFract
 							diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
 								"  differs from {0} {1} px ({2:0.000}%), in smooth areas {3} px of {4:0.0}%",
 								_benchSnapshotEngine[phase.view], diffs, 100.0 * diffs / total, smoothBad, 100.0 * smoothPx / total);
+							long off1 = _plot.CountRelativeDifferences(firstSnapshot, 0.01);
+							diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
+								", off by over 1% {0} px ({1:0.000}%)", off1, 100.0 * off1 / total);
 						}
 						else
 						{
@@ -2052,6 +2067,15 @@ namespace MtFract
 						if (phase.aa > 0)
 							diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
 								"  AA {0}x{0}: {1:#,0} px refined in {2:0} ms", phase.aa, _plot.LastAaRefined, _plot.LastAaTime.TotalMilliseconds);
+						//MTFRACT_BENCH_PICS=<folder>: save each phase's picture there, to compare them by eye
+						string picDir = Environment.GetEnvironmentVariable("MTFRACT_BENCH_PICS");
+						if (!string.IsNullOrEmpty(picDir))
+						{
+							Directory.CreateDirectory(picDir);
+							using (Bitmap pic = _plot.CopyPlotBitmap())
+								pic.Save(Path.Combine(picDir, string.Format("{0}-phase{1:00}.png", phase.view, _benchPhase)),
+									System.Drawing.Imaging.ImageFormat.Png);
+						}
 						writeBenchResults(phase.view, diff);
 					}
 
@@ -2079,7 +2103,14 @@ namespace MtFract
 						//new view (that first render is the phase's warm-up)
 						if (next.view == "deep121g")
 						{
-							startBench121G();
+							startBenchView(next.view, BENCH_121G_RE, BENCH_121G_IM, BENCH_121G_HEIGHT, BENCH_121G_WIDTH,
+								BENCH_121G_PIC_HEIGHT, BENCH_121G_ITER);
+							return;
+						}
+						if (next.view == "deep4e28")
+						{
+							startBenchView(next.view, BENCH_4E28_RE, BENCH_4E28_IM, BENCH_4E28_HEIGHT, BENCH_4E28_WIDTH,
+								BENCH_4E28_PIC_HEIGHT, BENCH_4E28_ITER);
 							return;
 						}
 						MultiRect viewRect = next.view == "zoom" ? BENCH_ZOOM_RECT : next.view == "deep" ? BENCH_DEEP_RECT : _benchFullRect;
@@ -2115,29 +2146,30 @@ namespace MtFract
 			private int benchRunsFor(string view)
 			{
 				if (!benchPhaseWanted(_benchPhase)) return 0;
+				if (view == "deep4e28") return 1;
 				return view == "deep121g" ? Math.Min(Program.BenchRuns, BENCH_121G_RUNS) : Program.BenchRuns;
 			}
 
-			/// <summary>Sets up and starts the 121G view (picture size and iterations of MandelPic2566.png).</summary>
-			private void startBench121G()
+			/// <summary>Sets up and starts a bench view saved from a picture (its center, height, size and iterations).</summary>
+			private void startBenchView(string name, string re, string im, double viewHeight, int picWidth, int picHeight, int iterations)
 			{
 				//the picture's own size even if it is bigger than this screen (setPictureSize would shrink it);
 				//the result line shows the size actually used
 				if (this.WindowState != FormWindowState.Normal)
 					this.WindowState = FormWindowState.Normal;
-				this.ClientSize = new Size(BENCH_121G_WIDTH, picFractal.Top + BENCH_121G_PIC_HEIGHT);
-				setIterations(BENCH_121G_ITER);
+				this.ClientSize = new Size(picWidth, picFractal.Top + picHeight);
+				setIterations(iterations);
 				Rectangle pr = _plot.PlotRect;
-				double height = BENCH_121G_HEIGHT;
+				double height = viewHeight;
 				double width = height * pr.Width / pr.Height;
-				BigFloat.TryParseCulture(BENCH_121G_RE, out BigFloat cRe);
-				BigFloat.TryParseCulture(BENCH_121G_IM, out BigFloat cIm);
+				BigFloat.TryParseCulture(re, out BigFloat cRe);
+				BigFloat.TryParseCulture(im, out BigFloat cIm);
 				MultiRect rect = new MultiRect();
 				rect.x0B = cRe - BigFloat.FromDouble(width / 2.0);
 				rect.y0B = cIm + BigFloat.FromDouble(height / 2.0);
 				rect.width = width;
 				rect.height = height;
-				Log.Info("Bench deep121g: {0}x{1}, {2} iterations", pr.Width, pr.Height, BENCH_121G_ITER);
+				Log.Info("Bench {0}: {1}x{2}, {3} iterations", name, pr.Width, pr.Height, iterations);
 				resetPanRect();
 				_plot.ForceTotalRecalc();
 				_plot.ResetPlotBoundary(rect);
@@ -2179,6 +2211,12 @@ namespace MtFract
 				{
 					_plot.GpuMode = _useGpuMenuItem.Checked ? eGpuMode.Auto : eGpuMode.Off;
 					Log.Info("Use GPU: {0}", _useGpuMenuItem.Checked);
+				}
+				//remember the choice (null settings in the benchmark)
+				if (_settings != null && _settings.UseGpu != _useGpuMenuItem.Checked)
+				{
+					_settings.UseGpu = _useGpuMenuItem.Checked;
+					_settings.Save();
 				}
 			}
 

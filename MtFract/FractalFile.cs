@@ -245,6 +245,8 @@ namespace MtFract
 		public int? WindowY { get; set; }
 		/// <summary>Folder last used for Open/Save Fractal and Export.</summary>
 		public string FractalFolder { get; set; }
+		/// <summary>Options > Use GPU as last set by the user; null (never set) = on when there is a GPU.</summary>
+		public bool? UseGpu { get; set; }
 		/// <summary>The last finished render, restored on startup (unless started with --fresh).</summary>
 		public FractalFile LastFractal { get; set; }
 

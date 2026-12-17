@@ -18,13 +18,15 @@ zoom videos.
   off well below about 1e-20; at shallower depths (such as 1e-11 with 65,536 iterations) it
   skips almost nothing, so each render first tries it on 144 sample pixels and uses it only when
   they skip at least 80% of their iterations. Otherwise the SIMD loops are used, unchanged.
-- **Optional GPU rendering** (DirectX 12 compute shaders via ComputeSharp), off by default.
-  Shallow views render directly in single precision. Deep views (down to a pixel spacing of 1e-30) are
+- **GPU rendering** (DirectX 12 compute shaders via ComputeSharp), on by default when a GPU is found
+  (Options > Use GPU; the choice is remembered in settings.json, not in pictures).
+  Shallow views render directly in single precision. Deep views (down to a pixel spacing of 1e-45) are
   rendered by perturbation in single precision, with the reference orbit from the CPU, and so are
-  their anti-aliasing samples. On an RTX 4060 that is about 14x faster than 16 AVX-512 cores
+  their anti-aliasing samples. Below a spacing of 1e-20 the deltas are kept scaled up by a power of two,
+  so they don't fall out of float's range (which ends near 1e-38). On an RTX 4060 that is about 14x faster than 16 AVX-512 cores
   (a 121G view at 3828x1994 with 65,536 iterations and 2x2 AA: 54 s on the CPU, 4 s on the GPU).
   Pixels in smooth areas come out the same; only pixels inside chaotic filaments, whose counts jump
-  between neighbours anyway, can differ. Deeper than 1e-30 the CPU renders.
+  between neighbours anyway, can differ. Deeper than 1e-45 the CPU renders.
 - **Smooth coloring**: fractional iteration counts, so colors blend between bands instead of
   stepping (`n − log₂(ln|z|)`, see `MtFract/SmoothIter.cs`).
 - **Adaptive anti-aliasing**: only pixels whose color differs from a neighbor get extra samples
