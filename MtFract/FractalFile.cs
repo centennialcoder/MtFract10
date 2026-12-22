@@ -247,6 +247,9 @@ namespace MtFract
 		public string FractalFolder { get; set; }
 		/// <summary>Options > Use GPU as last set by the user; null (never set) = on when there is a GPU.</summary>
 		public bool? UseGpu { get; set; }
+		/// <summary>Window Size menu: fixed picture size; null = same as the window.</summary>
+		public int? PictureWidth { get; set; }
+		public int? PictureHeight { get; set; }
 		/// <summary>The last finished render, restored on startup (unless started with --fresh).</summary>
 		public FractalFile LastFractal { get; set; }
 

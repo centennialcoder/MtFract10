@@ -64,7 +64,10 @@ namespace MtFract
 			private ToolTip _toolTip;
 
 			//Screen Bitmap
-			private Bitmap bmpScreen;		//what is displayed on screen
+			private Bitmap bmpScreen;		//the picture at its full size (what gets saved)
+			private Size _picSize;			//size of the picture being rendered; picFractal only shows it
+			private Size _lockedSize;		//fixed picture size; empty = same as the window
+			private ToolStripMenuItem _picSizeMenuItem;
 			private Bitmap bmpDouble;		//local copy of myPlot's bmpScreen
 
 			//flags
@@ -202,6 +205,12 @@ namespace MtFract
 
 						//One row: menu on the left, toolbar right after it, picture below
 						//(sizes depend on display scaling, so lay out at runtime)
+						//"Window Size" menu after Options; its items are rebuilt each time it opens
+						_picSizeMenuItem = new ToolStripMenuItem("Window Size");
+						_picSizeMenuItem.DropDownItems.Add(new ToolStripMenuItem());	//so it opens
+						_picSizeMenuItem.DropDownOpening += picSizeMenuItem_DropDownOpening;
+						menuMain.Items.Insert(menuMain.Items.IndexOf(optionsToolStripMenuItem) + 1, _picSizeMenuItem);
+						menuMain.PerformLayout();
 						menuMain.Location = new Point(0, 0);
 						toolStrip1.Location = new Point(menuMain.Right, 0);
 						int picTop = Math.Max(menuMain.Bottom, toolStrip1.Bottom);
@@ -214,6 +223,7 @@ namespace MtFract
 						//sized by hand in frmMain_Resize (so it can be kept to even sizes), not by anchoring
 						picFractal.Anchor = AnchorStyles.Top | AnchorStyles.Left;
 						picFractal.SetBounds(0, picTop, plotWidth, plotHeight);
+						_picSize = picFractal.Size;
 						CenterToScreen();	//the default cascade position would push a big window off the bottom
 
 						//Load Toolstrip images
@@ -245,8 +255,8 @@ namespace MtFract
 						_recalcAll = true;
 						_series = new SeriesData();
 						_params = new Params();
-						_params.PanRect = new MultiRect(0, 0, (double)picFractal.Width, (double)picFractal.Height);
-						_params.WindowSize = picFractal.Size;		//shown as Picture Size in Parameters
+						_params.PanRect = new MultiRect(0, 0, (double)_picSize.Width, (double)_picSize.Height);
+						_params.WindowSize = _picSize;		//shown as Picture Size in Parameters
 						_params.ZoomVal = 1.0d;
 
 						//forms
@@ -260,10 +270,10 @@ namespace MtFract
 						lblFileName.Text = _series.NextSaveFile;
 
 						//create plot
-						_plot = new Plot(picFractal.Width, picFractal.Height, DEFAULT_ITERATIONS, _colors);
+						_plot = new Plot(_picSize.Width, _picSize.Height, DEFAULT_ITERATIONS, _colors);
 
 						//Create Screen Bitmap
-						bmpScreen = new Bitmap(picFractal.Width, picFractal.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+						bmpScreen = new Bitmap(_picSize.Width, _picSize.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
 						
 						//Connect to Plot Events
 						_plot.RenderFinishedEvent += new EventHandler(plotFinished);
@@ -350,7 +360,8 @@ namespace MtFract
 						}
 						optionsToolStripMenuItem.DropDownItems.Add(_aaSamplesMenuItem);
 
-						Log.Info("Initial plot {0}x{1}, {2} iterations, {3} x{4}, SIMD {5}", picFractal.Width, picFractal.Height,
+
+						Log.Info("Initial plot {0}x{1}, {2} iterations, {3} x{4}, SIMD {5}", _picSize.Width, _picSize.Height,
 							DEFAULT_ITERATIONS, DEFAULT_CYCLE_TYPE, DEFAULT_CYCLE_FACTOR, MandelSimd.Description);
 						//the last rendered picture from settings.json, or the whole set
 						_settings = (Program.BenchRuns > 0) ? null : AppSettings.Load();
@@ -358,6 +369,17 @@ namespace MtFract
 						if (_settings?.UseGpu != null && _useGpuMenuItem.Enabled)
 							_useGpuMenuItem.Checked = _settings.UseGpu.Value;
 						this.FormClosing += (s, ev) => { try { saveSettingsOnExit(); } catch (Exception ex) { cErrlog.Log(ex); } };
+						//a fixed picture size from last time, whatever size this screen is
+						if (_settings?.PictureWidth >= 16 && _settings.PictureHeight >= 16)
+						{
+							var size = new Size(_settings.PictureWidth.Value, _settings.PictureHeight.Value);
+							lockPictureSize(size);
+							//the window: as much of that size as fits this screen
+							int winWidth = size.Width, winHeight = size.Height;
+							fitPlotToScreen(picTop, ref winWidth, ref winHeight);
+							this.ClientSize = new Size(winWidth, picTop + winHeight);
+							CenterToScreen();
+						}
 						if (_settings == null || !restoreSettings())
 							_plot.CalcPlot(_recalcAll);
 						_recalcAll = false;
@@ -395,6 +417,7 @@ namespace MtFract
 					try
 					{
 						if (_plot == null) return;
+						if (this.WindowState == FormWindowState.Minimized) return;	//no client area: keep the picture as it is
 
 						//picFractal fills the client area below the toolbar, rounded down to even sizes
 						//(H.264/H.265 in yuv420p, the usual ffmpeg video format, needs an even width and height)
@@ -402,24 +425,11 @@ namespace MtFract
 						picHt = Math.Max(10, this.ClientSize.Height - picFractal.Top) & ~1;
 						if (picFractal.Width != picWd || picFractal.Height != picHt)
 							picFractal.Size = new Size(picWd, picHt);
-						string sSize = string.Format("({0},{1})", picWd, picHt);
-						updateTitle();
-						Log.Info("picFractal size now " + sSize);
-						if (picWd < 10)
-							picWd = 10;
-						if (picHt < 10)
-							picHt = 10;
+						Log.Info("picFractal size now ({0},{1})", picWd, picHt);
 
-						resetPanRect();
-
-						//shown as Picture Size in Parameters
-						_params.WindowSize = new Size(picWd, picHt);
-
-						//change plot size
-						_plot.ResetPlotSize(picWd, picHt);
-
-						//change bmpScreen size
-						bmpScreen = new Bitmap(picWd, picHt, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+						//a fixed picture size is only shown at a different scale
+						if (_lockedSize.IsEmpty)
+							setRenderSize(new Size(picWd, picHt));
 						picFractal.Invalidate();
 					}
 					catch (Exception ex) 
@@ -446,8 +456,8 @@ namespace MtFract
 						if (_plot.RenderStatus != eRenderStatus.Render_Finished)
 							return;
 
-						//mouse position in picFractal
-						Point zoomPt = new Point(e.X, e.Y);
+						//mouse position in the picture (e is relative to the form)
+					Point zoomPt = picturePoint(new Point(e.X - picFractal.Left, e.Y - picFractal.Top));
 
 						//Wheel up = 120, Wheel down = -120
 						downTicks = e.Delta / 120;
@@ -509,9 +519,8 @@ namespace MtFract
 				{
 					try
 					{
-						//Start of drag operation
-						_down.X = e.X;
-						_down.Y = e.Y;
+						//Start of drag operation (in picture pixels)
+						_down = picturePoint(e.Location);
 						Console.WriteLine("Mouse Down({0}, {1})", e.X, e.Y);
 
 						//tooltip
@@ -545,7 +554,7 @@ namespace MtFract
 						if (_series.bWaitingForCenter)
 						{
 							//calculate position of mouse location on Complex plane
-							MultiPt PlotIdx = plotPt(e.Location);
+							MultiPt PlotIdx = plotPt(picturePoint(e.Location));
 							complexPt = _plot.ComplexPt(PlotIdx);
 
 							//Set CenterPoint for mySeries
@@ -565,8 +574,9 @@ namespace MtFract
 							return;
 
 						//Calculate change to panRect
-						_params.PanRect.x0 = _params.PanRect.x0 + e.X - _down.X;
-						_params.PanRect.y0 = _params.PanRect.y0 + e.Y - _down.Y;
+						Point up = picturePoint(e.Location);
+						_params.PanRect.x0 = _params.PanRect.x0 + up.X - _down.X;
+						_params.PanRect.y0 = _params.PanRect.y0 + up.Y - _down.Y;
 
 						//reset movement
 						_move = new Point(0, 0);
@@ -582,10 +592,11 @@ namespace MtFract
 					try
 					{
 						if (_plot == null) return;
-						if (e.Location.Equals(_mousePt)) { return; }
+						Point pt = picturePoint(e.Location);
+						if (pt.Equals(_mousePt)) { return; }
 
 						//Get Point Mouse is over
-						_mousePt = e.Location;
+						_mousePt = pt;
 						MultiPt IndexPt = plotPt(_mousePt);
 						_params.ComplexPt = _plot.ComplexPt(IndexPt);
 						_params.MousePt = "(" + IndexPt.x.ToString("#") + "," +
@@ -603,8 +614,8 @@ namespace MtFract
 						//drag bitmap if left mouse button pressed
 						if (e.Button == System.Windows.Forms.MouseButtons.Left)
 						{
-							_move.X = e.X - _down.X;
-							_move.Y = e.Y - _down.Y;
+							_move.X = pt.X - _down.X;
+							_move.Y = pt.Y - _down.Y;
 							Console.WriteLine("Mouse Move({0},{1})" ,e.X , e.Y );
 							this.picFractal.Invalidate(); 
 						}
@@ -623,7 +634,14 @@ namespace MtFract
 				{
 					//repaint Mandelbrot
 					updateBmpScreen();				//update bmpScreen (from pan or myPlot)
-					e.Graphics.DrawImage(bmpScreen, 0, 0);	//drew bmpScreen
+					Rectangle view = viewRect();
+					if (view.Size == bmpScreen.Size)
+						e.Graphics.DrawImage(bmpScreen, view.X, view.Y, view.Width, view.Height);
+					else
+					{	//fixed size: scaled to fit the window
+						e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
+						e.Graphics.DrawImage(bmpScreen, view);
+					}
 					Log.Info("picFractal painted");
 				}
 
@@ -709,7 +727,7 @@ namespace MtFract
 						if (pause)
 						{
 							using (Brush b = new SolidBrush(Color.FromArgb(40, 40, 40)))
-							{
+						{
 								g.FillRectangle(b, 3, 2, 4, 12);
 								g.FillRectangle(b, 9, 2, 4, 12);
 							}
@@ -883,7 +901,7 @@ namespace MtFract
 					{
 						//no center picked, or it is off the picture: zoom into the middle of the current view
 						MultiPt idx = ZoomCenterIndexPt();
-						if (idx.x < 0 || idx.y < 0 || idx.x >= picFractal.Width || idx.y >= picFractal.Height)
+						if (idx.x < 0 || idx.y < 0 || idx.x >= _picSize.Width || idx.y >= _picSize.Height)
 						{
 							_series.ZoomCenter = _plot.ComplexPt(new MultiPt(
 								_plot.PlotRect.Width / 2.0, _plot.PlotRect.Height / 2.0));
@@ -926,6 +944,10 @@ namespace MtFract
 						picFractal.Invalidate();
 					}
 
+					//every frame of a series is the same size, even if the window is resized or moved
+					if (_series.ZoomType != eZoomType.Manual && _lockedSize.IsEmpty)
+						lockPictureSize(_picSize);
+
 					//start next member of series if in series
 					if ((_plot.RenderStatus == eRenderStatus.Render_Finished) &&
 						(_series.ZoomType != eZoomType.Manual))
@@ -959,8 +981,8 @@ namespace MtFract
 				//resets panRect
 				_params.PanRect.x0 = 0d;
 				_params.PanRect.y0 = 0d;
-				_params.PanRect.width = picFractal.Width;
-				_params.PanRect.height = picFractal.Height;
+				_params.PanRect.width = _picSize.Width;
+				_params.PanRect.height = _picSize.Height;
 				_params.ZoomVal = 1d;
 				picFractal.Invalidate();
 			}
@@ -1057,7 +1079,7 @@ namespace MtFract
 					MultiPt indexPt = ZoomCenterIndexPt();
 
 					//get center of picFrac
-					MultiPt CenterPt = new MultiPt(picFractal.Width / 2.0, picFractal.Height / 2.0);
+					MultiPt CenterPt = new MultiPt(_picSize.Width / 2.0, _picSize.Height / 2.0);
 
 					//how far is ZoomCenter from center of picFractal
 					deltaX = CenterPt.x - indexPt.x;
@@ -1092,15 +1114,15 @@ namespace MtFract
 					//create Plot if necessary
 					if (_plot == null)
 					{
-						_plot = new Plot(picFractal.Width, picFractal.Height, DEFAULT_ITERATIONS, _colors);
+						_plot = new Plot(_picSize.Width, _picSize.Height, DEFAULT_ITERATIONS, _colors);
 					}
 
 					//check if anything changed
 					if ((_params.ZoomVal == 1.0) &&
 						(_params.PanRect.topLeft.x == 0d) &&
 						(_params.PanRect.topLeft.y == 0d) &&
-						(_params.PanRect.width == picFractal.Width) &&
-						(_params.PanRect.height == picFractal.Height) &&
+						(_params.PanRect.width == _picSize.Width) &&
+						(_params.PanRect.height == _picSize.Height) &&
 						(_params.NextMaxIter == _params.NumIter) &&
 						_move.X == 0d && _move.Y == 0d && 
 						!_recalcAll)
@@ -1167,7 +1189,7 @@ namespace MtFract
 						}
 						else
 						{//1:1 fast anti-aliasing by doubling bitmap
-							bmpDouble = new Bitmap(_plot.BmpPlot, 2 * picFractal.Width, 2 * picFractal.Height);
+							bmpDouble = new Bitmap(_plot.BmpPlot, 2 * _picSize.Width, 2 * _picSize.Height);
 						}
 					}
 
@@ -1180,7 +1202,7 @@ namespace MtFract
 					if (_plot.RenderStatus == eRenderStatus.Render_Finished)
 					{
 						//all black
-						scrGraphics.FillRectangle(Brushes.Black, 0, 0, picFractal.Width, picFractal.Height);
+						scrGraphics.FillRectangle(Brushes.Black, 0, 0, _picSize.Width, _picSize.Height);
 
 						//Get int rectangle from panRect
 						System.Drawing.Rectangle intRect = new Rectangle(
@@ -1198,7 +1220,7 @@ namespace MtFract
 					}
 					else
 					{	//draw from bmpDouble without pan/zoom
-						scrGraphics.DrawImage(bmpDouble, 0, 0, picFractal.Width, picFractal.Height);
+						scrGraphics.DrawImage(bmpDouble, 0, 0, _picSize.Width, _picSize.Height);
 					}
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
@@ -1546,15 +1568,113 @@ namespace MtFract
 				return true;
 			}
 
-			/// <summary>Sets the picture size (rounded down to even, shrunk to fit the screen) by sizing the window.</summary>
+			/// <summary>Changes the size of the picture being rendered.</summary>
+			private void setRenderSize(Size size)
+			{
+				if (size == _picSize) return;
+				_picSize = size;
+				resetPanRect();
+				//shown as Picture Size in Parameters
+				_params.WindowSize = size;
+				_plot.ResetPlotSize(size.Width, size.Height);
+				bmpScreen = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+				updateTitle();
+				picFractal.Invalidate();
+			}
+
+			/// <summary>Fixes the picture size (empty = same as the window) and remembers it in settings.json.</summary>
+			private void lockPictureSize(Size size)
+			{
+				_lockedSize = size;
+				if (_settings != null)
+				{
+					_settings.PictureWidth = size.IsEmpty ? (int?)null : size.Width;
+					_settings.PictureHeight = size.IsEmpty ? (int?)null : size.Height;
+					_settings.Save();
+				}
+				setRenderSize(size.IsEmpty ? new Size(picFractal.Width, picFractal.Height) : size);
+				updateTitle();
+				Log.Info("Picture size {0}x{1}{2}", _picSize.Width, _picSize.Height, size.IsEmpty ? " (same as window)" : " (fixed)");
+			}
+
+			/// <summary>Where the picture is drawn in picFractal: all of it, or scaled to fit and centered.</summary>
+			private Rectangle viewRect()
+			{
+				Size view = picFractal.Size;
+				if (view == _picSize) return new Rectangle(Point.Empty, view);
+				double scale = Math.Min((double)view.Width / _picSize.Width, (double)view.Height / _picSize.Height);
+				int width = Math.Max(1, (int)Math.Round(_picSize.Width * scale));
+				int height = Math.Max(1, (int)Math.Round(_picSize.Height * scale));
+				return new Rectangle((view.Width - width) / 2, (view.Height - height) / 2, width, height);
+			}
+
+			/// <summary>A point in picFractal as a point in the picture.</summary>
+			private Point picturePoint(Point p)
+			{
+				Rectangle r = viewRect();
+				return new Point((int)Math.Floor((p.X - r.X) * (double)_picSize.Width / r.Width),
+					(int)Math.Floor((p.Y - r.Y) * (double)_picSize.Height / r.Height));
+			}
+
+			private void picSizeMenuItem_DropDownOpening(object sender, EventArgs e)
+			{
+				//only between renders, and not in the middle of a series
+				bool canChange = _plot.RenderStatus == eRenderStatus.Render_Finished && _series.ZoomType == eZoomType.Manual;
+				ToolStripItemCollection items = _picSizeMenuItem.DropDownItems;
+				items.Clear();
+				void add(string text, Size size, bool isCurrent)
+				{
+					var mi = new ToolStripMenuItem(text) { Checked = isCurrent, Enabled = canChange };
+					mi.Click += (s, ev) => choosePictureSize(size);
+					items.Add(mi);
+				}
+				var uhd = new Size(3840, 2160);
+				var hd = new Size(1920, 1080);
+				add("4K (3840 x 2160)", uhd, _lockedSize == uhd);
+				add("HD (1920 x 1080)", hd, _lockedSize == hd);
+				add("Window Size", Size.Empty, _lockedSize.IsEmpty);
+				//a size that came from an opened file or a zoom series
+				if (!_lockedSize.IsEmpty && _lockedSize != uhd && _lockedSize != hd)
+					add(string.Format("{0} x {1} (current)", _lockedSize.Width, _lockedSize.Height), _lockedSize, true);
+			}
+
+			/// <summary>Window Size menu: the current view is rendered again at the new size.</summary>
+			private void choosePictureSize(Size size)
+			{
+				try
+				{
+					if (_plot.RenderStatus != eRenderStatus.Render_Finished) return;
+					Size before = _picSize;
+					FractalFile f = buildFractalFile(true, false);
+					f.Picture = null;
+					using (Bitmap preview = _plot.CopyPlotBitmap())
+					{
+						lockPictureSize(size);
+						if (_picSize != before)
+							applyFractal(f, true, preview);
+					}
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			/// <summary>
+			/// Sets the picture size (rounded down to even). The window is sized to match; if the size is already fixed
+			/// or too big for this screen, the picture keeps the full size and the window shows it scaled down.
+			/// </summary>
 			private void setPictureSize(int width, int height)
 			{
 				width &= ~1;
 				height &= ~1;
 				int picTop = picFractal.Top;
+				int fitWidth = width, fitHeight = height;
+				fitPlotToScreen(picTop, ref fitWidth, ref fitHeight);
+				if (!_lockedSize.IsEmpty || fitWidth != width || fitHeight != height)
+				{
+					lockPictureSize(new Size(width, height));
+					return;
+				}
 				if (this.WindowState != FormWindowState.Normal)
 					this.WindowState = FormWindowState.Normal;
-				fitPlotToScreen(picTop, ref width, ref height);
 				if (picFractal.Width == width && picFractal.Height == height) return;
 				this.ClientSize = new Size(width, picTop + height);		//frmMain_Resize sizes the picture and the plot
 				keepOnScreen();
@@ -1994,6 +2114,9 @@ namespace MtFract
 				if (Program.Fresh || _settings.LastFractal == null) return false;
 				Log.Info("Restoring the last rendered picture from " + AppSettings.FilePath);
 				bool ok;
+				//a fixed picture size wins over the size of the last render
+				if (!_lockedSize.IsEmpty)
+					_settings.LastFractal.Picture = new FractalFile.PictureInfo { Width = _lockedSize.Width, Height = _lockedSize.Height };
 				using (Bitmap preview = loadLastRenderPicture(_settings.LastFractal))
 					ok = applyFractal(_settings.LastFractal, false, preview);
 				keepOnScreen();
@@ -2049,7 +2172,7 @@ namespace MtFract
 						{
 							//compare with this view's first phase (CPU Double, or scalar perturbation for the deep view)
 							long diffs = _plot.CountDifferences(firstSnapshot);
-							double total = (double)picFractal.Width * picFractal.Height;
+							double total = (double)_picSize.Width * _picSize.Height;
 							long smoothBad = _plot.CountSmoothDifferences(firstSnapshot, out long smoothPx);
 							diff += string.Format(System.Globalization.CultureInfo.InvariantCulture,
 								"  differs from {0} {1} px ({2:0.000}%), in smooth areas {3} px of {4:0.0}%",
@@ -2185,7 +2308,7 @@ namespace MtFract
 					total += ms;
 				}
 				double avg = total / _benchTimesMs.Count;
-				double mpix = (double)picFractal.Width * picFractal.Height / 1e6;
+				double mpix = (double)_picSize.Width * _picSize.Height / 1e6;
 #if DEBUG
 				string config = "Debug";
 #else
@@ -2194,7 +2317,7 @@ namespace MtFract
 				string line = string.Format(System.Globalization.CultureInfo.InvariantCulture,
 					"{0:yyyy-MM-dd HH:mm:ss}  view {16}  {1}  .NET {2}  {3} cores  {4}x{5}  {6} iter  {7}  {8} x{9}  {10}  best {11:0.0} ms  avg {12:0.0} ms  {13:0.00} MPix/s  runs [{14}]  checksum {15:X16}  engine {17}{18}",
 					DateTime.Now, config, Environment.Version, Environment.ProcessorCount,
-					picFractal.Width, picFractal.Height, _params.NumIter, _plot.DataType,
+					_picSize.Width, _picSize.Height, _params.NumIter, _plot.DataType,
 					_colors.CycleType, _colors.CycleFactor, Path.GetFileName(_colors.ColorFile),
 					best, avg, mpix / (best / 1000.0),
 					string.Join(", ", _benchTimesMs.ConvertAll(ms => ms.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture))),
@@ -2265,7 +2388,7 @@ namespace MtFract
 				{
 					plotWidth = (int)(plotWidth * scale) & ~1;
 					plotHeight = (int)(plotHeight * scale) & ~1;
-					Log.Info(string.Format("Default picture shrunk to {0}x{1} to fit the screen", plotWidth, plotHeight));
+					Log.Info(string.Format("Largest window picture on this screen: {0}x{1}", plotWidth, plotHeight));
 				}
 			}
 
@@ -2274,7 +2397,7 @@ namespace MtFract
 			/// </summary>
 			private void updateTitle()
 			{
-				string s = string.Format("MTFrac ({0},{1})", picFractal.Width, picFractal.Height);
+				string s = string.Format("MTFrac ({0},{1}{2})", _picSize.Width, _picSize.Height, _lockedSize.IsEmpty ? "" : " fixed");
 				if (_plot != null)
 				{
 					s += "   Zoom " + Plot.FormatMagnification(_plot.Magnification);
@@ -2334,7 +2457,8 @@ namespace MtFract
 					//save file if we are rendering Series
 					if (_series.ZoomType != eZoomType.Manual)
 					{
-						picFractal.Refresh();	//draw the finished plot into bmpScreen before saving it
+						updateBmpScreen();	//draw the finished plot into bmpScreen before saving it (even if minimized)
+						picFractal.Invalidate();
 						saveNextPic();
 					}
 				}

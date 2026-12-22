@@ -79,6 +79,7 @@ Or open `MtFract.sln` in Visual Studio. The `ColorMaps` folder is copied next to
 | Color map and cycling | Options > Colors, File > Open Color Map |
 | Precision | Options > Precision > Double or Perturbation (deep zoom, default); Bilinear approximation (on by default, used only where it is faster) |
 | GPU / smooth coloring | Options > Use GPU, Options > Smooth coloring |
+| Picture size (4K, HD, or follow the window) | Window Size menu |
 | Save / open a picture's settings | File > Save Fractal, File > Open Fractal (`.mtfract`, a PNG saved by MtFract, or an old `.txt`) |
 | Save the picture | File > Save Image As, or File > Save Next Image (the series' next numbered file) |
 | Export the location | File > Export > Kalle's Fraktaler (`.kfr`) or Fractint (`.par`) |
