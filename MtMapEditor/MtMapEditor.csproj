@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Stand-alone color map editor. It compiles MtFract's own color form and Coloring class (linked, not copied),
+       so there is one form to maintain and this program does not need MtFract to run. -->
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>MtFract</RootNamespace>
+    <AssemblyName>MtMapEditor</AssemblyName>
+    <ApplicationIcon>..\MtFract\Resources\MTFrac.ico</ApplicationIcon>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\MtFract\Coloring.cs" Link="Shared\Coloring.cs" />
+    <Compile Include="..\MtFract\cErrlog.cs" Link="Shared\cErrlog.cs" />
+    <Compile Include="..\MtFract\SmoothIter.cs" Link="Shared\SmoothIter.cs" />
+    <Compile Include="..\MtFract\frmColorMap.cs" Link="Shared\frmColorMap.cs" />
+    <Compile Include="..\MtFract\frmColorMap.Designer.cs" Link="Shared\frmColorMap.Designer.cs" DependentUpon="frmColorMap.cs" />
+    <!-- the name the form looks its resources up by -->
+    <EmbeddedResource Include="..\MtFract\frmColorMap.resx" Link="Shared\frmColorMap.resx" LogicalName="MtFract.frmColorMap.resources" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\ColorMaps\*.map" LinkBase="ColorMaps">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+</Project>

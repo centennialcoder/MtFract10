@@ -240,7 +240,7 @@ namespace MtFract
 						//Colors
 						string sExeFile = Assembly.GetExecutingAssembly().Location;
 						string sPath = Path.GetDirectoryName(sExeFile);
-						string sColorFile = Path.Combine(sPath, "ColorMaps", Coloring.DEFAULT_COLOR_MAP);
+						string sColorFile = Path.Combine(ColorMapsFolder, Coloring.DEFAULT_COLOR_MAP);
 						_colors = new Coloring(DEFAULT_CYCLE_TYPE, 1, DEFAULT_CYCLE_FACTOR, sColorFile);
 						Log.Info("Color map {0} (exists={1})", sColorFile, File.Exists(sColorFile));
 
@@ -1371,7 +1371,7 @@ namespace MtFract
 				"MtFract files (*.mtfract, *.png, *.txt)|*.mtfract;*.png;*.txt|MtFract fractal (*.mtfract)|*.mtfract|" +
 				"Pictures saved by MtFract (*.png)|*.png|Old MtFract files (*.txt)|*.txt|All files (*.*)|*.*";
 
-			private static string ColorMapsFolder => Path.Combine(AppContext.BaseDirectory, "ColorMaps");
+			private static string ColorMapsFolder => Coloring.MapsFolder;
 
 			/// <summary>Current anti-aliasing as 0 (off) or N for N x N.</summary>
 			private int currentAa() => _aaOn ? _plot.AaSamples : 0;

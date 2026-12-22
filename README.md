@@ -35,7 +35,8 @@ zoom videos.
   is the same as a single pass.
 - **Progress** in the title bar, updated every second: `Calculating 88%`, `AA 2x2 40%`, `Fine detail 4x4 37%`.
 - **Color maps**: Fractint-style `.map` files (in `ColorMaps/`), with linear, geometric or
-  exponential color cycling.
+  exponential color cycling. A map can have any number of colors (Fractint itself reads only the first 256);
+  the default, `Mark1024.map`, has 1024. `MtMapEditor` creates and edits maps without MtFract running.
 - **Zoom series**: zooms in automatically by a fixed factor per frame and saves each frame as a
   numbered PNG (or BMP), ready to assemble into a video.
 - **Save and restore**: pictures are saved as JSON (`.mtfract`) with everything needed to render them
@@ -77,6 +78,7 @@ Or open `MtFract.sln` in Visual Studio. The `ColorMaps` folder is copied next to
 | Iteration limit | Depth drop-down on the toolbar |
 | Coordinates, size, render time, engine | Options > Parameters |
 | Color map and cycling | Options > Colors, File > Open Color Map |
+| Create or edit a color map on its own | `dotnet run --project MtMapEditor -c Release`, or `MtMapEditor.exe [file.map]` |
 | Precision | Options > Precision > Double or Perturbation (deep zoom, default); Bilinear approximation (on by default, used only where it is faster) |
 | GPU / smooth coloring | Options > Use GPU, Options > Smooth coloring |
 | Picture size (4K, HD, or follow the window) | Window Size menu |
@@ -137,7 +139,9 @@ Anti-aliasing and smooth coloring both reduce flicker and make the video compres
 | `MtFract/BigFloat.cs` | Arbitrary-precision coordinates for deep zoom |
 | `MtFract/Coloring.cs` | Color maps and color cycling |
 | `MtFract/frmMain.cs` | Main window, mouse handling, series and benchmark driver |
+| `MtFract/frmColorMap.cs` | Color map editor form, shared with `MtMapEditor` |
 | `ColorMaps/` | Color map files |
+| `MtMapEditor/` | Stand-alone color map editor |
 | `BenchmarkSuite1/` | Separate micro-benchmarks |
 
 ## License

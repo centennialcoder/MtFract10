@@ -133,7 +133,30 @@ namespace MtFract
 				LoadColorMap(sColorFile);
 			}
 
-			public const string DEFAULT_COLOR_MAP = "Mark.map";
+			public const string DEFAULT_COLOR_MAP = "Mark1024.map";
+
+			/// <summary>
+			/// Folder of the color maps, shared by MtFract and the map editor. When running from a build inside the
+			/// source tree this is the source's ColorMaps folder, so edited maps are seen by both programs and are not
+			/// lost by a rebuild; otherwise it is the ColorMaps folder next to the exe.
+			/// </summary>
+			public static string MapsFolder
+			{
+				get
+				{
+					try
+					{
+						for (DirectoryInfo dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+						{
+							string sMaps = Path.Combine(dir.FullName, "ColorMaps");
+							if (File.Exists(Path.Combine(dir.FullName, "MtFract.sln")) && Directory.Exists(sMaps))
+								return sMaps;
+						}
+					}
+					catch (Exception ex) { cErrlog.Log(ex); }
+					return Path.Combine(AppContext.BaseDirectory, "ColorMaps");
+				}
+			}
 
 			public Coloring() : this(eCycleType.Linear, 1, 1.0, DEFAULT_COLOR_MAP)
 			{
@@ -207,7 +230,7 @@ namespace MtFract
 						int.TryParse(fnParseWord(ref sLines[i]), out r);
 						int.TryParse(fnParseWord(ref sLines[i]), out g);
 						int.TryParse(fnParseWord(ref sLines[i]), out b);
-						tempColor[ColorNum] = Color.FromArgb(r, g, b);
+						tempColor[ColorNum] = Color.FromArgb(Math.Clamp(r, 0, 255), Math.Clamp(g, 0, 255), Math.Clamp(b, 0, 255));
 						ColorNum++;
 					}
 
@@ -220,8 +243,25 @@ namespace MtFract
 					{
 						ChangeNumColors(ColorNum);
 					}
+					InvalidateColorCache();
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			/// <summary>
+			/// Writes the colors and cycling to a map file, which becomes the current ColorFile.
+			/// Throws if the file can't be written.
+			/// </summary>
+			public void SaveColorMap(string sFile)
+			{
+				System.Text.StringBuilder sOut = new System.Text.StringBuilder(NumColors * 13 + 40);
+				sOut.AppendLine("[CycleType]");
+				sOut.AppendLine(((int)CycleType).ToString() + "," + CycleStart.ToString() + "," + CycleFactor.ToString("0.000"));
+				foreach (Color c in ColorMap)
+					sOut.AppendLine(c.R.ToString("000") + " " + c.G.ToString("000") + " " + c.B.ToString("000"));
+				File.WriteAllText(sFile, sOut.ToString());
+				_colorFile = sFile;
+				_name = Path.GetFileName(sFile);
 			}
 
 			public System.Drawing.Color ColorLookup(int NumIter, int MaxIter)
@@ -319,10 +359,11 @@ namespace MtFract
 
 				//wrap into the map (never negative, never past the end, 0 for NaN or infinity)
 				long colorIdx = (double.IsNaN(pos) || double.IsInfinity(pos)) ? 0 : (long)System.Math.Floor(pos);
-				int n = ColorMap.Length;
+				Color[] map = _colorMap;	//read once: the color form may replace the map while render threads run
+				int n = map.Length;
 				colorIdx %= n;
 				if (colorIdx < 0) colorIdx += n;
-				return ColorMap[colorIdx];
+				return map[colorIdx];
 			}
 
 			private void BuildColorCache(int MaxIter)
@@ -401,7 +442,7 @@ namespace MtFract
 				try
 				{
 					//get path (next to the exe, not the current directory)
-					sPath = Path.Combine(AppContext.BaseDirectory, "ColorMaps");
+					sPath = MapsFolder;
 
 					//use the default map if it's there
 					string sDefault = Path.Combine(sPath, DEFAULT_COLOR_MAP);

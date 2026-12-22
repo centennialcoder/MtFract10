@@ -1,21 +1,32 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
-using System.Data;
 using System.Drawing;
+using System.IO;
 using System.Linq;
-using System.Text;
 using System.Windows.Forms;
-using System.Reflection;
+//the form has a grid column named Color
+using DColor = System.Drawing.Color;
 
 namespace MtFract
 {
+	/// <summary>
+	/// Color map editor. MtFract shows it from Options > Colors (edits go straight into its Coloring; Refresh recolors
+	/// the picture), and MtMapEditor.exe runs it as its main window.
+	/// </summary>
 	public partial class frmColorMap : Form
 	{
 		#region Private
 
-			Coloring _coloring;
-			bool bLoading = false;
+			private const int MAX_COLORS = 65536;
+			private const int MAX_UNDO = 100;
+
+			private Coloring _coloring;
+			private bool bLoading = false;
+			private readonly bool _standalone;				//main window of MtMapEditor, not a tool window of MtFract
+			private bool _dirty;							//colors or cycling changed since the last load or save
+			private readonly List<DColor[]> _undo = new List<DColor[]>();
+			private int _stripAnchor;						//row where a drag on the strip started
 
 		#endregion //Private
 
@@ -26,254 +37,241 @@ namespace MtFract
 				InitializeComponent();
 			}
 
-			public frmColorMap(Coloring aColoring)
+			public frmColorMap(Coloring aColoring) : this(aColoring, false)
+			{
+			}
+
+			public frmColorMap(Coloring aColoring, bool standalone)
 			{
 				InitializeComponent();
 				_coloring = aColoring;
+				_standalone = standalone;
+				if (_standalone)
+				{
+					cmdHide.Text = "Close";
+					StartPosition = FormStartPosition.CenterScreen;
+				}
 				SetColoring();
+				cmdUndo.Enabled = false;
 			}
 
 		#endregion //Constructors
 
-		#region Controls
+		#region Grid and strip
 
 			private void grdColor_CellValueChanged(object sender, DataGridViewCellEventArgs e)
 			{
-				int Row, Col;
-				int r, g, b;
-	
 				if (bLoading)
 					return;
 
 				try
 				{
-					Row = e.RowIndex;
-					Col = e.ColumnIndex;
-
-					//Row tests
-					if (Row <= 0)
-						return;
-					if (Row >= _coloring.ColorMap.Length)
+					int row = e.RowIndex;
+					if ((row < 0) || (row >= _coloring.NumColors) || (e.ColumnIndex < 1) || (e.ColumnIndex > 3))
 						return;
 
-					//col test
-					if ((Col > 0) && (Col < 4))
+					//anything that isn't a number puts the old color back
+					DColor[] map = CopyMap();
+					if (int.TryParse(Convert.ToString(grdColor[1, row].Value), out int r) &&
+						int.TryParse(Convert.ToString(grdColor[2, row].Value), out int g) &&
+						int.TryParse(Convert.ToString(grdColor[3, row].Value), out int b))
 					{
-						//get rgb values
-						if (grdColor[1, Row].Value is int)
-							r = (int)grdColor[1, Row].Value;
-						else
-							int.TryParse(grdColor[1, Row].Value.ToString(), out r);
-
-						if (grdColor[2, Row].Value is int)
-							g = (int)grdColor[1, Row].Value;
-						else
-							int.TryParse(grdColor[3, Row].Value.ToString(), out g);
-
-						if (grdColor[3, Row].Value is int)
-							b = (int)grdColor[1, Row].Value;
-						else
-							int.TryParse(grdColor[3, Row].Value.ToString(), out b);
-
-						//set color
-						_coloring.ColorMap[Row - 1] = 
-							System.Drawing.Color.FromArgb(r, g, b);
-						grdColor[4, Row].Style.BackColor = _coloring.ColorMap[Row - 1];
-						grdColor[4, Row].Value = _coloring.ColorMap[Row - 1].Name;
+						map[row] = DColor.FromArgb(Math.Clamp(r, 0, 255), Math.Clamp(g, 0, 255), Math.Clamp(b, 0, 255));
+						PushUndo();
+						_coloring.ColorMap = map;
+						SetDirty(true);
 					}
-
+					bLoading = true;
+					ShowRow(row);
+					picStrip.Invalidate();
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
+				finally { bLoading = false; }
 			}
 
-			private void grdColor_DoubleClick(object sender, System.Windows.Forms.DataGridViewCellEventArgs e)
+			private void grdColor_DoubleClick(object sender, DataGridViewCellEventArgs e)
 			{
-				//Open ColorDialog to edit this row
-				int row;
-				System.Drawing.Color newColor;
-				ColorDialog cDialog;
-				
+				//Open ColorDialog to edit this row (red, green and blue cells are for typing)
+				if ((e.RowIndex >= 0) && ((e.ColumnIndex == 0) || (e.ColumnIndex == 4)))
+					PickColor(e.RowIndex, e.RowIndex);
+			}
 
-				try
+			private void grdColor_SelectionChanged(object sender, EventArgs e)
+			{
+				if (!bLoading)
+					ShowSelection();
+			}
+
+			private void picStrip_Paint(object sender, PaintEventArgs e)
+			{
+				//the whole map, with the selected rows marked underneath
+				if ((_coloring == null) || (_coloring.NumColors == 0))
+					return;
+				DColor[] map = _coloring.ColorMap;
+				int w = picStrip.ClientSize.Width;
+				int h = picStrip.ClientSize.Height - 6;
+				using (SolidBrush brush = new SolidBrush(DColor.Black))
 				{
-					row = e.RowIndex;
-					cDialog = new ColorDialog();
-					cDialog.Color = _coloring.ColorMap[row - 1];
-					cDialog.FullOpen = true;
-					cDialog.AnyColor = true;
-					DialogResult result = cDialog.ShowDialog();
-
-					if (result == System.Windows.Forms.DialogResult.OK)
+					for (int x = 0; x < w; x++)
 					{
-						//save new color
-						newColor = cDialog.Color;
-						_coloring.ColorMap[row] = newColor;
-
-						//update grdColor
-						grdColor[1, row].Value = newColor.R;
-						grdColor[2, row].Value = newColor.G;
-						grdColor[3, row].Value = newColor.B;
-						grdColor[4, row].Value = newColor.Name;
-						grdColor[4, row].Style.BackColor = newColor;
+						brush.Color = map[(int)((long)x * map.Length / w)];
+						e.Graphics.FillRectangle(brush, x, 0, 1, h);
 					}
 				}
-				catch (Exception ex) { cErrlog.Log(ex); }
+				if (GetSelectedRows(out int first, out int last))
+				{
+					int x1 = (int)((long)first * w / map.Length);
+					int x2 = (int)((long)(last + 1) * w / map.Length);
+					e.Graphics.FillRectangle(SystemBrushes.Highlight, x1, h + 1, Math.Max(x2 - x1, 3), 5);
+				}
+			}
+
+			private void picStrip_Resize(object sender, EventArgs e)
+			{
+				picStrip.Invalidate();
+			}
+
+			private int StripRow(int x)
+			{
+				return Math.Clamp((int)((long)x * _coloring.NumColors / Math.Max(picStrip.ClientSize.Width, 1)), 0, _coloring.NumColors - 1);
+			}
+
+			private void picStrip_MouseDown(object sender, MouseEventArgs e)
+			{
+				if ((e.Button != MouseButtons.Left) || (_coloring.NumColors == 0))
+					return;
+				//Shift+click extends the selection
+				if (((ModifierKeys & Keys.Shift) == 0) || !GetSelectedRows(out _stripAnchor, out _))
+					_stripAnchor = StripRow(e.X);
+				SelectRows(_stripAnchor, StripRow(e.X));
+			}
+
+			private void picStrip_MouseMove(object sender, MouseEventArgs e)
+			{
+				if ((e.Button == MouseButtons.Left) && (_coloring.NumColors > 0))
+					SelectRows(_stripAnchor, StripRow(e.X));
+			}
+
+		#endregion //Grid and strip
+
+		#region Selected colors
+
+			private void cmdColor_Click(object sender, EventArgs e)
+			{
+				if (GetSelectedRows(out int first, out int last))
+					PickColor(first, last);
 			}
 
 			private void cmdSmooth_Click(object sender, EventArgs e)
 			{	//smooth colors in selected rows between top and bottom color
-				int rowStart, rowEnd, row, col;
-				int cnt, numSteps;
-				int rStart, gStart, bStart, rEnd, gEnd, bEnd;
-				float rStep, gStep, bStep;
+				if (!GetSelectedRows(out int first, out int last) || (last - first < 2))
+					return;
+				DColor[] map = CopyMap();
+				for (int i = first + 1; i < last; i++)
+					map[i] = Blend(map[first], map[last], (double)(i - first) / (last - first));
+				ApplyMap(map, first, last);
+			}
 
-				try
-				{
-					//get start and end selected rows
-					rowStart = -1;
-					rowEnd = -1;
-					for(row = 0; row < grdColor.Rows.Count; row++)
-					{
-						for (col = 0; col < grdColor.Columns.Count; col++)
-						{
-							if (grdColor[col, row].Selected)
-							{	//this cell is selected
-								if (rowStart < 0)
-								{
-									rowStart = row;
-									rowEnd = row;
-								}
-								else if (row < rowStart)
-									rowStart = row;
-								if (row > rowEnd)
-									rowEnd = row;
-							}
-						}
-					}
-					
-					//exit if nothing selected
-					if ((rowStart < 0) || (rowEnd < 0))
-						return;
-
-					numSteps = rowEnd - rowStart;
-					if (numSteps <= 1)
-						return;		//no smothing needed
-
-					//Get Start color
-					if (grdColor[1, rowStart].Value is int)
-						rStart = (int)grdColor[1, rowStart].Value;
-					else
-						int.TryParse(grdColor[1, rowStart].Value.ToString(), out rStart);
-
-					if (grdColor[2, rowStart].Value is int)
-						gStart = (int)grdColor[2, rowStart].Value;
-					else
-						int.TryParse(grdColor[2, rowStart].Value.ToString(), out gStart);
-
-					if (grdColor[1, rowStart].Value is int)
-						bStart = (int)grdColor[3, rowStart].Value;
-					else
-						int.TryParse(grdColor[3, rowStart].Value.ToString(), out bStart);
-
-					//Get end color
-					if (grdColor[1, rowEnd].Value is int)
-						rEnd = (int)grdColor[1, rowEnd].Value;
-					else
-						int.TryParse(grdColor[1, rowEnd].Value.ToString(), out rEnd);
-
-					if (grdColor[2, rowEnd].Value is int)
-						gEnd = (int)grdColor[2, rowEnd].Value;
-					else
-						int.TryParse(grdColor[2, rowEnd].Value.ToString(), out gEnd);
-
-					if (grdColor[1, rowEnd].Value is int)
-						bEnd = (int)grdColor[3, rowEnd].Value;
-					else
-						int.TryParse(grdColor[3, rowEnd].Value.ToString(), out bEnd);
-
-					//get color iterations
-					rStep = (float)(rEnd - rStart) / (float)numSteps;
-					gStep = (float)(gEnd - gStart) / (float)numSteps;
-					bStep = (float)(bEnd - bStart) / (float)numSteps;
-
-					//write smoothed colors to grid and ColorMap
-					for (cnt = 0; cnt < numSteps; cnt++)
-					{
-						int r,g,b;
-						r = rStart + (int)(cnt * rStep);
-						g = gStart + (int)(cnt * gStep);
-						b = bStart + (int)(cnt * bStep);
-						grdColor[1, rowStart + cnt].Value = r;
-						grdColor[2, rowStart + cnt].Value = g;
-						grdColor[3, rowStart + cnt].Value = b;
-						_coloring.ColorMap[rowStart + cnt] = 
-							System.Drawing.Color.FromArgb(r, g, b);
-						grdColor[4, rowStart + cnt].Value = 
-							_coloring.ColorMap[rowStart + cnt].Name;
-						grdColor[4, rowStart + cnt].Style.BackColor = 
-							_coloring.ColorMap[rowStart + cnt];
-					}
-
-					
-				}
-				catch (Exception ex) { cErrlog.Log(ex); }	
+			private void cmdReverse_Click(object sender, EventArgs e)
+			{
+				if (!GetSelectedRows(out int first, out int last) || (first == last))
+					return;
+				DColor[] map = CopyMap();
+				Array.Reverse(map, first, last - first + 1);
+				ApplyMap(map, first, last);
 			}
 
 			private void cmdAdd_Click(object sender, EventArgs e)
 			{
-				//Add a color
-				try
-				{
-					int newrow = grdColor.Rows.Add(1);
-					//int newrow = grdColor.Rows.Count;
-					_coloring.ChangeNumColors(newrow);
-					
-					//set to black
-					grdColor[0, newrow].Value = newrow;
-					grdColor[1, newrow].Value = 0;
-					grdColor[2, newrow].Value = 0;
-					grdColor[3, newrow].Value = 0;
-					grdColor[4, newrow].Value = System.Drawing.Color.Black.Name;
-				}
-				catch(Exception ex){cErrlog.Log(ex);}
+				//Insert colors after the selection, blending into the next one (the map wraps: after the last color comes the first)
+				if (!GetSelectedRows(out _, out int last))
+					last = _coloring.NumColors - 1;
+				int count = Math.Min((int)nudAdd.Value, MAX_COLORS - _coloring.NumColors);
+				if (count < 1)
+					return;
+				List<DColor> map = new List<DColor>(_coloring.ColorMap);
+				DColor from = map[last];
+				DColor to = map[(last + 1) % map.Count];
+				map.InsertRange(last + 1, Enumerable.Range(1, count).Select(i => Blend(from, to, (double)i / (count + 1))));
+				ApplyMap(map.ToArray(), last + 1, last + count);
 			}
 
 			private void cmdDel_Click(object sender, EventArgs e)
 			{
-				//Delete a color
-				int curRow;
-				try
-				{
-					curRow = grdColor.SelectedCells[0].RowIndex;
-
-					//reorder other colors
-					for (int i = curRow; i < _coloring.NumColors - 1; i++)
-					{
-						_coloring.ColorMap[i] = _coloring.ColorMap[i + 1];
-					}
-
-					_coloring.ChangeNumColors(_coloring.NumColors - 1);
-
-					//remove from grid
-					grdColor.Rows.RemoveAt(curRow);
-				}
-				catch (Exception ex) { cErrlog.Log(ex); }
+				//Delete the selected colors (a map keeps at least one)
+				if (!GetSelectedRows(out int first, out int last) || (last - first + 1 >= _coloring.NumColors))
+					return;
+				List<DColor> map = new List<DColor>(_coloring.ColorMap);
+				map.RemoveRange(first, last - first + 1);
+				int row = Math.Min(first, map.Count - 1);
+				ApplyMap(map.ToArray(), row, row);
 			}
+
+		#endregion //Selected colors
+
+		#region Whole map
+
+			private void cmdStretch_Click(object sender, EventArgs e)
+			{
+				//Same color sequence over a different number of colors
+				DColor[] old = _coloring.ColorMap;
+				DColor[] map = new DColor[(int)nudStretch.Value];
+				if (map.Length == old.Length)
+					return;
+				for (int i = 0; i < map.Length; i++)
+				{
+					double pos = (double)i * (old.Length - 1) / (map.Length - 1);
+					int lo = (int)pos;
+					map[i] = Blend(old[lo], old[Math.Min(lo + 1, old.Length - 1)], pos - lo);
+				}
+				ApplyMap(map, 0, 0);
+			}
+
+			private void cmdNew_Click(object sender, EventArgs e)
+			{
+				if (!ConfirmDiscard())
+					return;
+				ApplyMap(NewMap(), 0, 0);
+				_coloring.ColorFile = "";
+				txtFile.Text = "";
+				SetDirty(true);
+			}
+
+			/// <summary>Starting point for a new map: 256 greys, black to white.</summary>
+			public static DColor[] NewMap()
+			{
+				return Enumerable.Range(0, 256).Select(i => DColor.FromArgb(i, i, i)).ToArray();
+			}
+
+			private void cmdUndo_Click(object sender, EventArgs e)
+			{
+				if (_undo.Count == 0)
+					return;
+				bool hasRows = GetSelectedRows(out int first, out int last);
+				_coloring.ColorMap = _undo[_undo.Count - 1];
+				_undo.RemoveAt(_undo.Count - 1);
+				cmdUndo.Enabled = _undo.Count > 0;
+				ShowMap();
+				if (hasRows)
+					SelectRows(Math.Min(first, _coloring.NumColors - 1), Math.Min(last, _coloring.NumColors - 1));
+				SetDirty(true);
+			}
+
+		#endregion //Whole map
+
+		#region Files
 
 			private void cmdLoad_Click(object sender, EventArgs e)
 			{
 				//load current file as colormap
-				if ((txtFile.Text != null) &&
-					(txtFile.Text != "") &&
-					System.IO.File.Exists(txtFile.Text))
-				{
-					_coloring.LoadColorMap(txtFile.Text);
-				}
+				if (!string.IsNullOrEmpty(txtFile.Text) && File.Exists(txtFile.Text) && ConfirmDiscard())
+					LoadFile(txtFile.Text);
 			}
 
 			/// <summary>Shows the Coloring's current map and cycling (after a fractal file changed them).</summary>
 			public void RefreshFromColoring()
 			{
+				ClearUndo();
 				SetColoring();
 			}
 
@@ -285,27 +283,52 @@ namespace MtFract
 
 			private void cmdBrowse_Click(object sender, EventArgs e)
 			{
-				OpenFileDialog openDialog = new OpenFileDialog();
 				try
 				{
-					openDialog.InitialDirectory = System.IO.Path.Combine(AppContext.BaseDirectory, "ColorMaps");
-					openDialog.Title = "Color Map Location";
-					openDialog.Filter = "Color Maps (*.map)|*.map|All Files (*.*)|*.*";
-					openDialog.FilterIndex = 1;
-					DialogResult result = openDialog.ShowDialog();
-					if ((result == System.Windows.Forms.DialogResult.OK) &&
-						(System.IO.File.Exists(openDialog.FileName)))
+					if (!ConfirmDiscard())
+						return;
+					using (OpenFileDialog openDialog = new OpenFileDialog())
 					{
-						txtFile.Text = openDialog.FileName;
-						_coloring.ColorFile = openDialog.FileName;
-						_coloring.LoadColorMap(openDialog.FileName);
-
-						//load colors to frmColorMap
-						SetColoring();
+						openDialog.InitialDirectory = CurrentFolder();
+						openDialog.Title = "Color Map Location";
+						openDialog.Filter = "Color Maps (*.map)|*.map|All Files (*.*)|*.*";
+						if ((openDialog.ShowDialog(this) == DialogResult.OK) && File.Exists(openDialog.FileName))
+							LoadFile(openDialog.FileName);
 					}
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}
+
+			private void cmdSave_Click(object sender, EventArgs e)
+			{	//Save Coloring to a file
+				bool saved = string.IsNullOrWhiteSpace(txtFile.Text) ? SaveAs() : SaveColors(txtFile.Text);
+				if (saved && !_standalone)
+					this.Hide();
+			}
+
+			private void cmdSaveAs_Click(object sender, EventArgs e)
+			{
+				SaveAs();
+			}
+
+			private void cmdHide_Click(object sender, EventArgs e)
+			{
+				if (_standalone)
+					Close();
+				else
+					this.Hide();
+			}
+
+			protected override void OnFormClosing(FormClosingEventArgs e)
+			{
+				if ((e.CloseReason == CloseReason.UserClosing) && !ConfirmDiscard())
+					e.Cancel = true;
+				base.OnFormClosing(e);
+			}
+
+		#endregion //Files
+
+		#region Cycling
 
 			private void optLinear_CheckedChanged(object sender, EventArgs e)
 			{
@@ -331,69 +354,40 @@ namespace MtFract
 
 			private void txtCycleStart_Validating(object sender, CancelEventArgs e)
 			{
-				int CycleStart;
-				try
+				if (!int.TryParse(txtCycleStart.Text, out int cycleStart))
+					e.Cancel = true;
+				else if (cycleStart != _coloring.CycleStart)
 				{
-					if (int.TryParse(txtCycleStart.Text, out CycleStart))
-					{
-						_coloring.CycleStart = CycleStart;
-					}
-					else
-						e.Cancel = true;
+					_coloring.CycleStart = cycleStart;
+					SetDirty(true);
 				}
-				catch (Exception ex) { cErrlog.Log(ex); }
 			}
 
 			private void txtFactor_Validating(object sender, CancelEventArgs e)
 			{
-				double factor;
-				try
+				bool ok = double.TryParse(txtFactor.Text, out double factor);
+				switch (_coloring.CycleType)
 				{
-					if (double.TryParse(txtFactor.Text, out factor))
-					{
-						switch (_coloring.CycleType)
-						{
-							case Coloring.eCycleType.Linear:
-								if (factor > 0)
-								{ _coloring.CycleFactor = factor; }
-								else
-								{ e.Cancel = true; }
-								break;
-
-							case Coloring.eCycleType.Exponential:
-								if (factor > 1d)
-									_coloring.CycleFactor = factor;
-								else
-									e.Cancel = true;
-								break;
-
-							default:
-								if (factor >= 1d)
-									_coloring.CycleFactor = factor;
-								else
-									e.Cancel = true;
-								break;
-						}
-					}
-					else
-						e.Cancel = true;
+					case Coloring.eCycleType.Linear:
+						ok = ok && (factor > 0);
+						break;
+					case Coloring.eCycleType.Exponential:
+						ok = ok && (factor > 1d);
+						break;
+					default:
+						ok = ok && (factor >= 1d);
+						break;
 				}
-				catch (Exception ex) { cErrlog.Log(ex); }
+				if (!ok)
+					e.Cancel = true;
+				else if (factor != _coloring.CycleFactor)
+				{
+					_coloring.CycleFactor = factor;
+					SetDirty(true);
+				}
 			}
 
-			private void cmdHide_Click(object sender, EventArgs e)
-			{
-				this.Hide();
-			}
-
-			private void cmdSave_Click(object sender, EventArgs e)
-			{	//Save Coloring to a file
-				this.Hide();
-				if ((txtFile.Text != null) && (txtFile.Text != ""))
-					SaveColors(txtFile.Text);
-			}
-
-		#endregion //Controls
+		#endregion //Cycling
 
 		#region Methods
 
@@ -402,25 +396,8 @@ namespace MtFract
 				//Set form Components based on Coloring
 				try
 				{
+					ShowMap();
 					bLoading = true;
-
-					//Title
-					this.Text = _coloring.Name;
-
-					//grdColor
-					grdColor.RowCount = _coloring.NumColors;
-					for (int row = 0; row < _coloring.NumColors; row++)
-					{
-						//Fill Grid with RGB values
-						grdColor[0, row].Value = row;
-						grdColor[1, row].Value = _coloring.ColorMap[row].R;
-						grdColor[2, row].Value = _coloring.ColorMap[row].G;
-						grdColor[3, row].Value = _coloring.ColorMap[row].B;
-						grdColor[4, row].Value = _coloring.ColorMap[row].Name;
-						
-						//Set color for this row
-						grdColor[4, row].Style.BackColor = _coloring.ColorMap[row];
-					}
 
 					//txtFile
 					txtFile.Text = _coloring.ColorFile;
@@ -433,9 +410,133 @@ namespace MtFract
 						_coloring.CycleFactor = 1d;
 					txtFactor.Text = _coloring.CycleFactor.ToString();
 					ChangeCycleType(_coloring.CycleType);
+					SetDirty(false);
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 				bLoading = false;
+			}
+
+			/// <summary>Fills the grid and the strip from the Coloring's map.</summary>
+			private void ShowMap()
+			{
+				bool wasLoading = bLoading;
+				try
+				{
+					bLoading = true;
+					grdColor.RowCount = _coloring.NumColors;
+					for (int row = 0; row < _coloring.NumColors; row++)
+						ShowRow(row);
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+				bLoading = wasLoading;
+				ShowSelection();
+			}
+
+			private void ShowRow(int row)
+			{
+				DColor c = _coloring.ColorMap[row];
+				grdColor[0, row].Value = row;
+				grdColor[1, row].Value = (int)c.R;
+				grdColor[2, row].Value = (int)c.G;
+				grdColor[3, row].Value = (int)c.B;
+				grdColor[4, row].Value = c.Name;
+				grdColor[4, row].Style.BackColor = c;
+				grdColor[4, row].Style.ForeColor = (c.R * 299 + c.G * 587 + c.B * 114 > 128000) ? DColor.Black : DColor.White;
+			}
+
+			private void ShowSelection()
+			{
+				if (GetSelectedRows(out int first, out int last))
+					lblSelected.Text = string.Format("{0} to {1} ({2} of {3})", first, last, last - first + 1, _coloring.NumColors);
+				else
+					lblSelected.Text = string.Format("none of {0}", _coloring.NumColors);
+				picStrip.Invalidate();
+			}
+
+			/// <summary>First and last row with a selected cell; false if nothing is selected.</summary>
+			private bool GetSelectedRows(out int first, out int last)
+			{
+				first = int.MaxValue;
+				last = -1;
+				foreach (DataGridViewCell cell in grdColor.SelectedCells)
+				{
+					first = Math.Min(first, cell.RowIndex);
+					last = Math.Max(last, cell.RowIndex);
+				}
+				return last >= 0;
+			}
+
+			/// <summary>Selects the rows between the two (in either order) and scrolls to the second one.</summary>
+			private void SelectRows(int from, int to)
+			{
+				bool wasLoading = bLoading;
+				try
+				{
+					bLoading = true;
+					grdColor.CurrentCell = grdColor[0, to];		//also scrolls
+					grdColor.ClearSelection();
+					for (int row = Math.Min(from, to); row <= Math.Max(from, to); row++)
+						grdColor[0, row].Selected = true;
+				}
+				catch (Exception ex) { cErrlog.Log(ex); }
+				bLoading = wasLoading;
+				ShowSelection();
+			}
+
+			private DColor[] CopyMap()
+			{
+				return (DColor[])_coloring.ColorMap.Clone();
+			}
+
+			/// <summary>Makes an edited map current (undoable) and selects these rows.</summary>
+			private void ApplyMap(DColor[] map, int first, int last)
+			{
+				PushUndo();
+				_coloring.ColorMap = map;
+				ShowMap();
+				SelectRows(first, last);
+				SetDirty(true);
+			}
+
+			private void PushUndo()
+			{
+				//edits always replace the array, so the old one can be kept as it is
+				_undo.Add(_coloring.ColorMap);
+				if (_undo.Count > MAX_UNDO)
+					_undo.RemoveAt(0);
+				cmdUndo.Enabled = true;
+			}
+
+			private void ClearUndo()
+			{
+				_undo.Clear();
+				cmdUndo.Enabled = false;
+			}
+
+			private static DColor Blend(DColor a, DColor b, double t)
+			{
+				return DColor.FromArgb(
+					(int)Math.Round(a.R + (b.R - a.R) * t),
+					(int)Math.Round(a.G + (b.G - a.G) * t),
+					(int)Math.Round(a.B + (b.B - a.B) * t));
+			}
+
+			private void PickColor(int first, int last)
+			{
+				using (ColorDialog cDialog = new ColorDialog())
+				{
+					cDialog.Color = _coloring.ColorMap[first];
+					cDialog.FullOpen = true;
+					cDialog.AnyColor = true;
+					if (cDialog.ShowDialog(this) != DialogResult.OK)
+						return;
+					DColor[] map = CopyMap();
+					//FromArgb drops the name of a known color, so the grid always shows hex
+					DColor c = DColor.FromArgb(cDialog.Color.R, cDialog.Color.G, cDialog.Color.B);
+					for (int i = first; i <= last; i++)
+						map[i] = c;
+					ApplyMap(map, first, last);
+				}
 			}
 
 			private void ChangeCycleType(Coloring.eCycleType newType)
@@ -463,44 +564,87 @@ namespace MtFract
 					}
 
 					//set Coloring
+					bool changed = _coloring.CycleType != newType;
 					_coloring.CycleType = newType;
-
+					if (changed)
+						SetDirty(true);
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
 			}
 
-			private void SaveColors(string sFile)
-			{	//save current colors to a file
-				int cnt;
-				StringBuilder sOut = new StringBuilder(1000);
+			private void SetDirty(bool dirty)
+			{
+				_dirty = dirty;
+				string sName = string.IsNullOrEmpty(_coloring.ColorFile) ? "New map" : Path.GetFileName(_coloring.ColorFile);
+				this.Text = sName + (dirty ? "*" : "") + (_standalone ? " - MtFract Map Editor" : "");
+			}
 
+			/// <summary>
+			/// Stand-alone only: offers to save changes. False means stay (cancelled, or the save failed).
+			/// In MtFract the edited colors stay in use when the form closes, so it doesn't ask.
+			/// </summary>
+			private bool ConfirmDiscard()
+			{
+				if (!_standalone || !_dirty)
+					return true;
+				switch (MessageBox.Show(this, "Save the changes to this color map?", "MtFract Map Editor",
+					MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question))
+				{
+					case DialogResult.Yes:
+						return string.IsNullOrEmpty(_coloring.ColorFile) ? SaveAs() : SaveColors(_coloring.ColorFile);
+					case DialogResult.No:
+						return true;
+					default:
+						return false;
+				}
+			}
+
+			private string CurrentFolder()
+			{
+				string sFolder = string.IsNullOrEmpty(_coloring.ColorFile) ? null : Path.GetDirectoryName(_coloring.ColorFile);
+				return Directory.Exists(sFolder) ? sFolder : Coloring.MapsFolder;
+			}
+
+			private void LoadFile(string sFile)
+			{
+				_coloring.ColorFile = sFile;
+				_coloring.LoadColorMap(sFile);
+				if (_coloring.NumColors == 0)
+					_coloring.ColorMap = NewMap();		//not a map file, or an empty one
+				RefreshFromColoring();
+			}
+
+			private bool SaveAs()
+			{
+				using (SaveFileDialog saveDialog = new SaveFileDialog())
+				{
+					saveDialog.InitialDirectory = CurrentFolder();
+					saveDialog.Title = "Save Color Map";
+					saveDialog.Filter = "Color Maps (*.map)|*.map|All Files (*.*)|*.*";
+					saveDialog.DefaultExt = "map";
+					saveDialog.FileName = Path.GetFileName(_coloring.ColorFile ?? "");
+					return (saveDialog.ShowDialog(this) == DialogResult.OK) && SaveColors(saveDialog.FileName);
+				}
+			}
+
+			private bool SaveColors(string sFile)
+			{	//save current colors to a file
 				try
 				{
-					//save type
-					sOut.AppendLine("[CycleType]");
-					sOut.AppendLine(((int)_coloring.CycleType).ToString() + "," +
-						_coloring.CycleStart.ToString() + "," +
-						_coloring.CycleFactor.ToString("0.000"));
-
-					//save Colors
-					for (cnt = 0; cnt < _coloring.NumColors; cnt++)
-					{
-						sOut.AppendLine(_coloring.ColorMap[cnt].R.ToString("000") + " " +
-							_coloring.ColorMap[cnt].G.ToString("000") + " " +
-							_coloring.ColorMap[cnt].B.ToString("000"));
-					}
-
-					//write file
-					System.IO.StreamWriter myWriter = new System.IO.StreamWriter(sFile);
-					myWriter.Write(sOut.ToString());
+					_coloring.SaveColorMap(sFile);
+					txtFile.Text = sFile;
+					SetDirty(false);
+					return true;
 				}
-				catch (Exception ex) { cErrlog.Log(ex); }
+				catch (Exception ex)
+				{
+					cErrlog.Log(ex);
+					MessageBox.Show(this, "Could not save " + sFile + "\n\n" + ex.Message, "Save Color Map",
+						MessageBoxButtons.OK, MessageBoxIcon.Warning);
+					return false;
+				}
 			}
 
 		#endregion //Methods
-
-
-
-
 	}
 }
