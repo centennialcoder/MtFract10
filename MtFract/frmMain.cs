@@ -1849,9 +1849,6 @@ namespace MtFract
 			{
 				try
 				{
-					if (_plot.RenderStatus == eRenderStatus.Render_InProgress)
-						return; //don't interrupt current render
-
 					using (var dlg = new OpenFileDialog())
 					{
 						dlg.Title = "Open Fractal";
@@ -1861,13 +1858,46 @@ namespace MtFract
 						FractalFile f = readFractalFile(dlg.FileName, this);
 						if (f == null) return;
 						rememberFolder(dlg.FileName);
+						bool busy = _plot.RenderStatus == eRenderStatus.Render_InProgress || _series.ZoomType != eZoomType.Manual;
+						if (busy && !confirmStopRender()) return;
 						using (Bitmap preview = loadPngPicture(dlg.FileName))
 							applyFractal(f, true, preview);
+						//a file with only zoom series settings renders nothing itself: redo the stopped picture
+						if (busy && f.View == null && f.Render == null && f.Picture == null)
+						{
+							_recalcAll = true;
+							RenderNextPlot();
+						}
 						if (_frmSeries != null && !_frmSeries.IsDisposed && _frmSeries.Visible)
 							_frmSeries.RefreshData(_series);
 					}
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
+			}
+
+			/// <summary>Asks to stop the render (and pause a zoom series) so a file can be opened; false = leave it running.</summary>
+			private bool confirmStopRender()
+			{
+				bool series = _series.ZoomType != eZoomType.Manual;
+				string question = series
+					? "A zoom series is running. Pause it, stop the current frame (it is not saved) and open this file?"
+					: "A picture is still rendering. Stop it and open this file?";
+				if (MessageBox.Show(this, question, "MtFract", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+					MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+					return false;
+
+				//the series first, so the stopped frame is not saved and no new one starts
+				if (_series.ZoomType != eZoomType.Manual)
+				{
+					_seriesResumeType = _series.ZoomType;
+					_series.ZoomType = eZoomType.Manual;
+				}
+				_seriesPauseRequested = false;
+				updateSeriesButton();
+				_plot.StopAndWait();
+				Application.DoEvents();	//let the stopped render's last update run before the file is applied
+				Log.Info("Render stopped to open a file");
+				return true;
 			}
 
 			private void rememberFolder(string file)

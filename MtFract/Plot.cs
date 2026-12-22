@@ -169,6 +169,7 @@ namespace MtFract
 
 			//flags and status
 			private eRenderStatus _renderStatus;		//status of current calculation
+			private Task _renderTask = Task.CompletedTask;	//the worker of the latest render
 			private eDataType _dataType;				//the current data type
 			private eShortCut shortcut;					//possible shortcut method to reuse previous values
 			private bool forceTotalRecalc;				//skip rendering shortcuts
@@ -444,6 +445,14 @@ namespace MtFract
 			}
 
 			//flags and status
+			/// <summary>Stops a render and waits until its worker has let go of the plot.</summary>
+			public void StopAndWait()
+			{
+				SetRenderStatus(eRenderStatus.Render_Finished);
+				try { _renderTask.Wait(); }
+				catch (AggregateException ex) { cErrlog.Log(ex.GetBaseException()); }
+			}
+
 			public eRenderStatus RenderStatus
 			{
 				get { return _renderStatus; }
@@ -1235,8 +1244,8 @@ namespace MtFract
 
 					//Asynchronously call outer loop - calculating Columns
 					//.NET 10 has no asynchronous delegate invocation, so run it on the thread pool instead
-					Task.Run(() => CalcMandelbrotColumns(bContinue))
-						.ContinueWith(t => cErrlog.Log(t.Exception.GetBaseException()), TaskContinuationOptions.OnlyOnFaulted);
+					_renderTask = Task.Run(() => CalcMandelbrotColumns(bContinue));
+					_renderTask.ContinueWith(t => cErrlog.Log(t.Exception.GetBaseException()), TaskContinuationOptions.OnlyOnFaulted);
 
 				}
 				catch (Exception ex) { cErrlog.Log(ex); }
